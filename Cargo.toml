@@ -16,6 +16,6 @@ members = [
 
 [workspace.package]
 edition = "2021"
-license = "MIT"
+license = "BlueOak-1.0.0"
 authors = ["Axonibyte Innovations, LLC"]
 repository = "https://forge.axonibyte.com/axonibyte/reaper"
