@@ -227,6 +227,7 @@ run_runner() {
       REAPER_SYSROOT="${WORK}/sysroot" \
       REAPER_POOL_MOUNT="${WORK}/pool" \
       REAPER_PROC="${WORK}/proc" \
+      REAPER_STOP_TIMEOUT="${REAPER_STOP_TIMEOUT:-10}" \
       "${runner}" "$@" ) > "${WORK}/out" 2> "${WORK}/err" || run_rc=$?
     printf '%s\n' "${run_rc}" > "${WORK}/status"
     return "${run_rc}"
@@ -1247,6 +1248,49 @@ log_has 'zfs rollback -r tank/state@pristine'
 if ls "${ctl}"/io/req.* >/dev/null 2>&1; then bad "a request was left behind"; else ok "no request left behind"; fi
 if ls "${ctl}"/io/res.* >/dev/null 2>&1; then bad "a reply was left behind"; else ok "no reply left behind"; fi
 run_runner control --project a-project stop
+
+new_case "stop does not return until the loop is gone, even if it ignores SIGTERM"
+FAKE_PLATFORM=Linux
+with_engine
+stopdir="${WORK}/pool/control/a-project"
+mkdir -p "${stopdir}"
+rm -f "${stopdir}/loop.pid"
+# A stand-in that refuses SIGTERM. The assertion is then about the contract --
+# whatever loop.pid names is gone when stop returns -- and not about who wins
+# a race, which is what made the leak check at the end of this file fail only
+# sometimes and only on some shells.
+#
+# Started as a GRANDCHILD, so this suite is not its parent: a killed child of
+# this shell would sit unreaped and still answer `kill -0`, and the assertion
+# would report a process still running when it was already dead. It writes its
+# own pid for the same reason -- $! here would be the intermediate shell.
+( sh -c 'trap "" TERM; printf "%s\n" "$$" > "$1"; while :; do sleep 1; done' \
+      sh "${stopdir}/loop.pid" >/dev/null 2>&1 & )
+stubborn=""
+stop_tries=0
+while [ -z "${stubborn}" ] && [ "${stop_tries}" -lt 50 ]; do
+    stubborn=$(cat "${stopdir}/loop.pid" 2>/dev/null || :)
+    [ -n "${stubborn}" ] || { sleep 1; stop_tries=$((stop_tries + 1)); }
+done
+if [ -n "${stubborn}" ] && kill -0 "${stubborn}" 2>/dev/null; then
+    ok "a loop that ignores SIGTERM is running as ${stubborn}"
+else
+    bad "the stand-in loop never started"
+fi
+REAPER_STOP_TIMEOUT=2
+run_runner control --project a-project stop
+unset REAPER_STOP_TIMEOUT
+if kill -0 "${stubborn}" 2>/dev/null; then
+    bad "stop returned while ${stubborn} was still running"
+    kill -KILL "${stubborn}" 2>/dev/null || :
+else
+    ok "stop waited, then killed a loop that would not stop for SIGTERM"
+fi
+if [ -f "${stopdir}/loop.pid" ]; then
+    bad "the pidfile outlived the stop"
+else
+    ok "the pidfile is gone"
+fi
 
 echo
 echo "nothing left running"

@@ -1138,8 +1138,42 @@ WRAPPER
 
 control_stop() {
     if control_running; then
-        announce "stop the control loop $(cat "${ctl_pid}")"
-        kill "$(cat "${ctl_pid}")" 2>/dev/null || true
+        ctl_victim=$(cat "${ctl_pid}")
+        announce "stop the control loop ${ctl_victim}"
+        kill "${ctl_victim}" 2>/dev/null || true
+        # Wait for it to be gone before returning. Signalling and returning
+        # made every caller race the loop: stop would return in microseconds
+        # while the loop, which spends nearly all of its life in `sleep 1`,
+        # was still on its way out. Whether that mattered depended on the
+        # shell -- FreeBSD's sh dropped it fast enough to hide the gap, dash
+        # did not -- so the only thing that noticed was the leak check at the
+        # end of the runner suite, failing on one run in many. A stop that
+        # does not mean stopped is the defect; the intermittent test was the
+        # symptom.
+        #
+        # Bounded, then KILL, the same shape as stop_stale_exec above. The
+        # limit is overridable so a test need not sit through the default, as
+        # the reset wrapper's limit is.
+        ctl_waited=0
+        while kill -0 "${ctl_victim}" 2>/dev/null \
+              && [ "${ctl_waited}" -lt "${REAPER_STOP_TIMEOUT:-10}" ]; do
+            sleep 1
+            ctl_waited=$((ctl_waited + 1))
+        done
+        if kill -0 "${ctl_victim}" 2>/dev/null; then
+            log "the control loop ${ctl_victim} did not stop for SIGTERM; killing it"
+            kill -KILL "${ctl_victim}" 2>/dev/null || true
+            # A KILLed process is gone from the kernel's side at once, but it
+            # answers kill -0 until it is reaped. The loop is detached, so
+            # init reaps it promptly; this only keeps the postcondition true
+            # rather than almost true.
+            ctl_waited=0
+            while kill -0 "${ctl_victim}" 2>/dev/null \
+                  && [ "${ctl_waited}" -lt 5 ]; do
+                sleep 1
+                ctl_waited=$((ctl_waited + 1))
+            done
+        fi
     fi
     rm -f "${ctl_pid}"
 }
