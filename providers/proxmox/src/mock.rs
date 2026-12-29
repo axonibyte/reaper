@@ -55,6 +55,16 @@ pub struct State {
     /// on this to prove that a refusal happened *before* the network, which is
     /// the whole claim the range guard makes.
     pub requests: Vec<(String, String)>,
+    /// Bodies of every `PUT .../config`, in order.
+    ///
+    /// The method and path cannot tell one config write from another, and
+    /// the fix for machine 9012 is precisely that two of them happen in a
+    /// particular ORDER -- the guards, then the disk. A test that can only
+    /// count them cannot say which came first.
+    pub config_writes: Vec<String>,
+    /// Fail any config write that attaches a disk, however much room the
+    /// storage reports. Machine 9012's case.
+    pub disk_allocation_fails: bool,
     pub task_seq: u32,
 
     // Behaviours a test can ask for.
@@ -109,6 +119,8 @@ impl MockPve {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("addr");
         let state = Arc::new(Mutex::new(State {
+            config_writes: Vec::new(),
+            disk_allocation_fails: false,
             storage_avail_bytes: 4 * 1024 * 1024 * 1024 * 1024,
             storage_avail_named: BTreeMap::new(),
             flake_next: 0,
@@ -356,6 +368,17 @@ task_timeout = "5s"
     pub fn request_count(&self) -> usize {
         self.with_state(|s| s.requests.len())
     }
+
+    /// Bodies of every `PUT .../config`, in the order they arrived.
+    pub fn config_bodies(&self) -> Vec<String> {
+        self.with_state(|s| s.config_writes.clone())
+    }
+
+    /// Make the hypervisor refuse to allocate a session disk even though its
+    /// storage reports room. Machine 9012's case; see the handler.
+    pub fn disk_allocation_fails(&self, yes: bool) {
+        self.state.lock().expect("mock state").disk_allocation_fails = yes;
+    }
 }
 
 impl Drop for MockPve {
@@ -411,6 +434,12 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()
     let (status, payload) = {
         let mut s = state.lock().expect("state lock");
         s.requests.push((method.clone(), path.clone()));
+        // Recorded BEFORE the handler runs, so a write that is refused is
+        // still visible: a test about ordering has to see the attempt, not
+        // only the ones that landed.
+        if method == "PUT" && path.ends_with("/config") {
+            s.config_writes.push(body.clone());
+        }
         if s.flake_next > 0 && path.contains("/tasks/") {
             s.flake_next -= 1;
             (502u16, json!({"errors": "bad gateway (mock flake)"}))
@@ -569,6 +598,35 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                 return (404, json!({"errors": "no such machine"}));
             };
             let form = parse_form(body);
+
+            // AN ALLOCATION THAT FAILS AFTER THE FIGURE SAID IT WOULD NOT.
+            //
+            // This is machine 9012's shape and the reason it is not derived
+            // from `storage_avail_bytes`: the provider ALREADY refuses a
+            // session up front when the reported free space is too small, so
+            // a mock that failed the allocation whenever the figure was small
+            // could only reproduce a case the provider never reaches. What
+            // happened on 9012 is that the figure said yes and lvcreate said
+            // no -- a check is not the operation -- so that divergence is
+            // what this models, and a test asks for it explicitly.
+            //
+            // The whole PUT fails together, applying nothing, which is what
+            // left 9012 with neither its tag nor its cleared protection.
+            if s.disk_allocation_fails
+                && form.keys().any(|k| {
+                    k.starts_with("virtio") || k.starts_with("scsi") || k.starts_with("sata")
+                })
+            {
+                return (
+                    500,
+                    json!({"message": format!(
+                        "lvcreate 'stand-in/vm-{key}-disk-1' error:   Volume group \
+                         \"stand-in\" has insufficient free space (5507 extents): \
+                         16384 required."
+                    )}),
+                );
+            }
+
             // 403 for a machine that is gone, like every per-VM route: the
             // ACL check precedes the existence check on a pool-scoped token.
             let Some(vm) = s.vms.get_mut(&key) else {

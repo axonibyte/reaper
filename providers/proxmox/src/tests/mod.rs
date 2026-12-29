@@ -891,10 +891,17 @@ fn a_blank_disk_is_attached_at_the_requested_size() {
 }
 
 #[test]
-fn the_disk_is_attached_in_the_same_call_as_the_expiry() {
-    // Not thrift for its own sake: a separate call would widen the window in
-    // which the machine exists without a tag, and that window is the one
-    // unrecoverable state in the design.
+fn the_guards_are_written_first_and_the_disk_in_a_call_of_its_own() {
+    // THE PREMISE THIS REPLACES WAS BACKWARDS. It read: "a separate call
+    // would widen the window in which the machine exists without a tag", and
+    // so the disk shared the guards' call. Sharing does not shorten that
+    // window -- it makes the window's END depend on the disk succeeding.
+    // Proxmox applies a config PUT atomically, so an allocation failure took
+    // the tag and the cleared protection down with it. That is machine 9012.
+    //
+    // Split, the window ends on a call that touches no storage, which is
+    // strictly sooner. Two writes is the correct count, and their ORDER is
+    // the property.
     let pve = pve_with_template();
     let p = provider_for(&pve);
     p.create(&request("a-session", 1_700_000_000))
@@ -902,14 +909,19 @@ fn the_disk_is_attached_in_the_same_call_as_the_expiry() {
 
     // Writes only. Reading the template's configuration to price the session
     // is a /config request too, and it is not what this is counting.
-    let config_writes = pve
-        .calls()
-        .iter()
-        .filter(|(m, p)| m == "PUT" && p.ends_with("/config"))
-        .count();
-    assert_eq!(
-        config_writes, 1,
-        "expected one config write, saw {config_writes}"
+    let bodies = pve.config_bodies();
+    assert_eq!(bodies.len(), 2, "the guards, then the disk: {bodies:?}");
+    assert!(
+        bodies[0].contains("tags") && bodies[0].contains("protection"),
+        "the first write carries both guards: {bodies:?}"
+    );
+    assert!(
+        !(bodies[0].contains("virtio") || bodies[0].contains("scsi")),
+        "the disk must not ride with the guards: {bodies:?}"
+    );
+    assert!(
+        bodies[1].contains("virtio") || bodies[1].contains("scsi"),
+        "the second write carries the disk: {bodies:?}"
     );
 }
 
@@ -1047,15 +1059,91 @@ fn protection_is_cleared_before_the_machine_is_ever_started() {
         started.is_none(),
         "create must not start the machine: {paths:?}"
     );
-    assert_eq!(
-        pve.calls()
-            .iter()
-            .filter(|(m, p)| m == "PUT" && p.ends_with("/config"))
-            .count(),
-        1,
-        "expiry, resources, disk and protection belong in one call: {paths:?}"
+    // The guards go on in ONE call, and it is the FIRST config write. They
+    // used to share that call with the session disk; see
+    // `a_disk_that_cannot_be_allocated_leaves_a_collectable_machine` for the
+    // machine that cost us.
+    let configs: Vec<_> = pve
+        .calls()
+        .iter()
+        .filter(|(m, p)| m == "PUT" && p.ends_with("/config"))
+        .cloned()
+        .collect();
+    assert!(
+        !configs.is_empty(),
+        "the guards must be written at all: {paths:?}"
     );
     assert!(config_at > 0);
+}
+
+#[test]
+fn a_disk_that_cannot_be_allocated_leaves_a_collectable_machine() {
+    // MACHINE 9012, REPRODUCED. The session disk used to ride in the same
+    // config PUT as the expiry tag and protection=0. Proxmox applies that PUT
+    // atomically, so when lvcreate ran out of extents the tag and the cleared
+    // protection went down with the disk -- leaving a machine that was
+    // untagged, so the sweeper never reported it, and still protected, so the
+    // cleanup destroy was refused. It had to be removed by hand.
+    let pve = pve_with_template();
+    pve.protect("9000");
+    // The storage reports plenty of room and the allocation fails anyway,
+    // which is what 9012 did: reaper's own pre-flight check passed on the
+    // reported figure, and lvcreate then ran out of extents. A check is not
+    // the operation.
+    pve.disk_allocation_fails(true);
+    let p = provider_for(&pve);
+
+    let mut req = request("a-session", 1);
+    req.data_disk_gb = Some(64);
+    let err = p.create(&req).expect_err("the disk cannot be allocated");
+
+    // The failure is reported as the disk's, not as a missing expiry: the
+    // expiry went on fine, and sending someone to look at tagging would be
+    // sending them to the wrong half.
+    let text = err.to_string();
+    assert!(
+        text.contains("session disk") && text.contains("insufficient free space"),
+        "the refusal must name the disk and the cause: {text}"
+    );
+
+    // AND THE MACHINE IS GONE, because the guards landed before the disk was
+    // attempted: protection was already cleared, so the cleanup destroy
+    // worked. Under the old ordering this destroy was refused.
+    assert!(
+        pve.machine_named("a-session").is_none(),
+        "an unattachable disk must not leave a machine behind"
+    );
+}
+
+#[test]
+fn the_guards_are_written_before_the_disk_is_attempted() {
+    // The ordering IS the fix, so it is asserted directly rather than only
+    // through its consequence. Two config writes: the guards, then the disk.
+    let pve = pve_with_template();
+    pve.protect("9000");
+    let p = provider_for(&pve);
+
+    let mut req = request("a-session", 1);
+    req.data_disk_gb = Some(8);
+    p.create(&req).expect("create");
+
+    let bodies = pve.config_bodies();
+    let guards = bodies
+        .iter()
+        .position(|b| b.contains("protection") && b.contains("tags"))
+        .expect("the guards are written");
+    let disk = bodies
+        .iter()
+        .position(|b| b.contains("virtio") || b.contains("scsi") || b.contains("sata"))
+        .expect("the disk is written");
+    assert!(
+        guards < disk,
+        "the guards must land before the disk is attempted: {bodies:?}"
+    );
+    assert_ne!(
+        guards, disk,
+        "the disk must not share the guards' call: {bodies:?}"
+    );
 }
 
 #[test]
