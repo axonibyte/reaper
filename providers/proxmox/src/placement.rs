@@ -19,6 +19,7 @@
 //! they wrote -- a chooser then places everything on the remaining pair and
 //! nothing says why. Refusing names the typo; skipping hides it.
 
+use crate::gib;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -146,6 +147,120 @@ fn unknown(kind: &str, named: &str, have: &BTreeSet<&str>) -> String {
         "placement names the {kind} {named:?}, which this cluster does not offer; it has {:?}",
         all
     )
+}
+
+/// What a storage said about its free space when it was asked.
+///
+/// NOT KNOWING IS NOT KNOWING THERE IS ROOM -- and it is not knowing there is
+/// none, either. A storage that does not answer is a third state, kept apart
+/// from both so the gate can prefer a measured pair over a silent one instead
+/// of treating silence as either a pass or a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    /// Free bytes, as the storage reported them.
+    Free(u64),
+    /// Asked, and no figure came back.
+    Unreported,
+}
+
+/// What a session costs on disk before it can be placed, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Need {
+    /// A full clone of the template. These are LVM templates with no
+    /// snapshots, so the clone is a copy and costs the template's full size.
+    pub template: u64,
+    /// The session's own data disk, where the provider attaches one.
+    pub session: u64,
+    /// What must still be free after both land.
+    pub floor: u64,
+}
+
+impl Need {
+    /// Saturating on purpose: an absurd configuration overflows UPWARD into a
+    /// total nothing can satisfy, so the gate refuses. Wrapping would make it
+    /// look satisfiable by everything, which is the dangerous direction.
+    pub fn total(self) -> u64 {
+        self.template
+            .saturating_add(self.session)
+            .saturating_add(self.floor)
+    }
+}
+
+/// What survived the disk gate.
+///
+/// A two-case result rather than a list, because the caller must not be able
+/// to rank a measured pair against an unmeasured one without noticing. Disk is
+/// cal's hard stop -- "do I have space at all" -- and it is settled here,
+/// before any node-load ranking runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// Pairs that reported their free space and have room for the whole need.
+    /// Rank among these and nothing else.
+    Fit(Vec<Pair>),
+    /// No pair reported room, and these never answered at all. The single-node
+    /// path already proceeds past a silent storage rather than refusing every
+    /// session over one that will not report itself; this preserves that, and
+    /// makes the caller handle it as its own case instead of hiding it in a
+    /// list of apparent survivors.
+    OnlyUnmeasured(Vec<Pair>),
+}
+
+/// Drop every pair that cannot hold the template, the session disk and the
+/// floor. Pure: free space arrives as an argument, so every rule below drives
+/// without a cluster.
+///
+/// WHY SILENCE LOSES TO A MEASUREMENT WHEN THERE IS A CHOICE. On one node, a
+/// storage that would not report its free space left exactly two options --
+/// refuse every session, or proceed unchecked -- and the provider proceeds,
+/// warning. With a set of pairs there is a third and better option: place on a
+/// pair that answered and has room. Silence is only taken when nothing
+/// measured has room, which is the same gamble as before and no larger.
+pub fn gate(room: &[(Pair, Room)], need: Need) -> Result<Gate, String> {
+    if room.is_empty() {
+        return Err(
+            "the disk gate was given no pair to consider, so nothing can be placed --              resolve the placement list first"
+                .into(),
+        );
+    }
+
+    let wanted = need.total();
+    let mut fit: Vec<Pair> = Vec::new();
+    let mut short: Vec<(&Pair, u64)> = Vec::new();
+    let mut unmeasured: Vec<Pair> = Vec::new();
+
+    for (pair, state) in room {
+        match *state {
+            Room::Free(avail) if avail >= wanted => fit.push(pair.clone()),
+            Room::Free(avail) => short.push((pair, avail)),
+            Room::Unreported => unmeasured.push(pair.clone()),
+        }
+    }
+
+    if !fit.is_empty() {
+        return Ok(Gate::Fit(fit));
+    }
+    if !unmeasured.is_empty() {
+        return Ok(Gate::OnlyUnmeasured(unmeasured));
+    }
+
+    // EVERY LOSING PAIR CARRIES ITS FIGURE. A bare "no room anywhere" sends an
+    // operator to look at each storage by hand to find how far short it was,
+    // and the answer is already in this function.
+    short.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let figures = short
+        .iter()
+        .map(|(p, avail)| format!("{p} has {}", gib(*avail)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "no (node, storage) pair has room for this session: it needs {} ({} template \
+         + {} session disk + {} floor) and {}",
+        gib(wanted),
+        gib(need.template),
+        gib(need.session),
+        gib(need.floor),
+        figures
+    ))
 }
 
 #[cfg(test)]
@@ -284,5 +399,117 @@ mod tests {
             Selector::from_parts(Some("alpha"), Some("bulk")).expect("pair"),
             Selector::Pair(pair("alpha", "bulk"))
         );
+    }
+
+    const GB: u64 = 1024 * 1024 * 1024;
+
+    /// A 64 GiB template, no session disk, a 10 GiB floor: the shape the real
+    /// clone takes, where `default_disk_gb = 64` is a full LVM copy.
+    fn need() -> Need {
+        Need {
+            template: 64 * GB,
+            session: 0,
+            floor: 10 * GB,
+        }
+    }
+
+    /// DISK IS A HARD STOP, NOT A PREFERENCE. cal's rule: a pair either has
+    /// space at all or it is out, and that is settled before node load ranks
+    /// anything. A pair with room for the template but not for the floor on
+    /// top of it is out, which is the case a template-only check would pass.
+    #[test]
+    fn a_pair_that_cannot_hold_the_whole_need_is_out_before_anything_ranks() {
+        let got = gate(
+            &[
+                (pair("alpha", "bulk"), Room::Free(80 * GB)), // 74 needed: fits
+                (pair("beta", "bulk"), Room::Free(70 * GB)),  // holds the template, not the floor
+            ],
+            need(),
+        )
+        .expect("one pair fits");
+        assert_eq!(got, Gate::Fit(vec![pair("alpha", "bulk")]));
+    }
+
+    /// WITH A CHOICE, A MEASUREMENT BEATS SILENCE. The single-node path had
+    /// only "refuse everything" or "proceed unchecked" and chose to proceed;
+    /// a set of pairs has a third option and must take it.
+    #[test]
+    fn a_pair_that_reported_room_beats_one_that_would_not_answer() {
+        let got = gate(
+            &[
+                (pair("alpha", "bulk"), Room::Unreported),
+                (pair("beta", "bulk"), Room::Free(80 * GB)),
+            ],
+            need(),
+        )
+        .expect("the measured pair fits");
+        assert_eq!(got, Gate::Fit(vec![pair("beta", "bulk")]));
+    }
+
+    /// AND SILENCE IS STILL TAKEN WHEN NOTHING MEASURED HAS ROOM, because
+    /// refusing every session over a storage that will not report itself is
+    /// the worse failure. It arrives as its own case so the caller cannot rank
+    /// it against a measured pair by accident.
+    #[test]
+    fn silence_is_taken_only_when_nothing_measured_has_room() {
+        let got = gate(
+            &[
+                (pair("alpha", "bulk"), Room::Unreported),
+                (pair("beta", "bulk"), Room::Free(GB)),
+            ],
+            need(),
+        )
+        .expect("the silent pair is all there is");
+        assert_eq!(got, Gate::OnlyUnmeasured(vec![pair("alpha", "bulk")]));
+    }
+
+    /// EVERY LOSING PAIR CARRIES ITS FIGURE. A bare "no room anywhere" sends
+    /// someone to read each storage by hand for a number this function held.
+    #[test]
+    fn when_every_pair_answered_and_none_has_room_the_refusal_names_each_figure() {
+        let e = gate(
+            &[
+                (pair("alpha", "bulk"), Room::Free(3 * GB)),
+                (pair("beta", "spare"), Room::Free(51 * GB)),
+            ],
+            need(),
+        )
+        .expect_err("refuses");
+        assert!(e.contains("74.0 GiB"), "the need is named: {e}");
+        assert!(e.contains("alpha:bulk") && e.contains("3.0 GiB"), "{e}");
+        assert!(e.contains("beta:spare") && e.contains("51.0 GiB"), "{e}");
+        // Closest first, so the pair worth freeing space on is read first.
+        assert!(
+            e.find("beta:spare") < e.find("alpha:bulk"),
+            "largest free space leads: {e}"
+        );
+    }
+
+    /// An empty gate input is the resolver's failure, not a cluster that is
+    /// full, and the message has to send someone to the right place.
+    #[test]
+    fn an_empty_gate_input_is_refused_as_a_resolution_failure() {
+        let e = gate(&[], need()).expect_err("refuses");
+        assert!(e.contains("resolve the placement list first"), "{e}");
+    }
+
+    /// A need that overflows saturates UPWARD, so an absurd configuration
+    /// refuses every pair. Wrapping would make it look satisfiable by all of
+    /// them, which is the direction that places a session that cannot fit.
+    #[test]
+    fn an_overflowing_need_refuses_rather_than_wrapping_into_a_small_one() {
+        let absurd = Need {
+            template: u64::MAX,
+            session: u64::MAX,
+            floor: u64::MAX,
+        };
+        assert_eq!(absurd.total(), u64::MAX);
+        let e = gate(&[(pair("alpha", "bulk"), Room::Free(u64::MAX - 1))], absurd)
+            .expect_err("refuses");
+        assert!(e.contains("no (node, storage) pair has room"), "{e}");
+
+        // CONTROL: the same gate admits a pair when the need is sane, or the
+        // refusal above proves only that it refuses everything.
+        assert!(gate(&[(pair("alpha", "bulk"), Room::Free(80 * GB))], need()).is_ok());
     }
 }
