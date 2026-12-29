@@ -167,6 +167,20 @@ pub trait Provider {
     /// fails -- they know the identifier, so leaking it would be carelessness.
     fn create(&self, req: &CreateRequest) -> Result<MachineRef>;
 
+    /// Where inside its own cluster this provider put the machine, in the
+    /// provider's own vocabulary, or `None` where the idea does not apply.
+    ///
+    /// CORE STORES THIS AND HANDS IT BACK; it never reads it. The string is
+    /// the provider's, and a provider that addresses a machine by its
+    /// location needs it on the record or a later verb cannot find the
+    /// machine again -- see `Session::node`.
+    ///
+    /// Defaulted, so a provider that places everything in one place need not
+    /// mention it.
+    fn placed_on(&self, _machine: &MachineRef) -> Option<String> {
+        None
+    }
+
     /// Move the expiry. Implementations must preserve any other metadata the
     /// machine carries: this is a shared cluster and reaper is not the only
     /// thing that writes tags.
