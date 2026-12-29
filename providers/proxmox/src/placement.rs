@@ -99,13 +99,13 @@ pub fn resolve(selectors: &[Selector], available: &[Pair]) -> Result<Vec<Pair>, 
         match sel {
             Selector::Node(n) => {
                 if !nodes.contains(n.as_str()) {
-                    return Err(unknown("node", n, nodes.iter().copied()));
+                    return Err(unknown("node", n, &nodes));
                 }
                 out.extend(available.iter().filter(|p| &p.node == n).cloned());
             }
             Selector::Storage(s) => {
                 if !storages.contains(s.as_str()) {
-                    return Err(unknown("storage", s, storages.iter().copied()));
+                    return Err(unknown("storage", s, &storages));
                 }
                 out.extend(available.iter().filter(|p| &p.storage == s).cloned());
             }
@@ -137,9 +137,11 @@ pub fn resolve(selectors: &[Selector], available: &[Pair]) -> Result<Vec<Pair>, 
     Ok(out.into_iter().collect())
 }
 
-fn unknown<'a>(kind: &str, named: &str, have: impl Iterator<Item = &'a str>) -> String {
-    let mut all: Vec<&str> = have.collect();
-    all.sort_unstable();
+/// Takes the set rather than an iterator so the ordering in the message is the
+/// set's own, guaranteed by its type, rather than a sort this function repeats
+/// over an already-ordered sequence.
+fn unknown(kind: &str, named: &str, have: &BTreeSet<&str>) -> String {
+    let all: Vec<&str> = have.iter().copied().collect();
     format!(
         "placement names the {kind} {named:?}, which this cluster does not offer; it has {:?}",
         all
