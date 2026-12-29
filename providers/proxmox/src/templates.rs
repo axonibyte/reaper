@@ -50,7 +50,7 @@ impl Templates {
     pub fn from_listing(listing: &Value) -> Result<Self, String> {
         let rows = listing
             .as_array()
-            .ok_or_else(|| "the guest listing is not an array of guests".to_string())?;
+            .ok_or_else(|| "the guest listing is not a list of guests".to_string())?;
         let mut t = Templates::default();
         for row in rows {
             let is_template = match row.get("template") {
@@ -257,6 +257,6 @@ mod tests {
     #[test]
     fn a_listing_that_is_not_an_array_is_refused() {
         let e = Templates::from_listing(&json!({"message": "nope"})).expect_err("refuses");
-        assert!(e.contains("not an array"), "{e}");
+        assert!(e.contains("not a list"), "{e}");
     }
 }

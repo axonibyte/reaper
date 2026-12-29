@@ -18,9 +18,17 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Vm {
     pub name: String,
+    /// Which node holds it.
+    ///
+    /// A ONE-NODE STAND-IN CANNOT TEST PLACEMENT. With a single node the
+    /// chosen node and the configured node are the same string, so every
+    /// mutant that swaps one for the other is a no-op and the arms that
+    /// "cover" placement pass against code that ignores it entirely. Four
+    /// did, measured, before this field existed.
+    pub node: String,
     pub tags: String,
     pub running: bool,
     pub template: bool,
@@ -35,6 +43,14 @@ pub struct Vm {
     /// must be able to see; the config route synthesizes a boot disk for
     /// everything else.
     pub diskless: bool,
+    /// Which storage this machine's cloned disks were put on.
+    ///
+    /// A full clone with `storage` set lands every disk there; without it,
+    /// each disk stays on whatever storage the SOURCE keeps it on. Recorded
+    /// because that difference is the whole point of choosing a pair, and a
+    /// stand-in that discarded the field could not tell a provider that
+    /// chose a storage from one that ignored its own choice.
+    pub boot_storage: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,10 +112,19 @@ pub struct State {
     /// until `/cluster/resources?type=storage` had to say which node a
     /// storage sits on.
     pub node: String,
+    /// Each node's load, as `/cluster/resources?type=node` reports it:
+    /// `(node, cpu fraction, mem used, mem total)`.
+    ///
+    /// Served because without it the rank sees nothing, falls to its
+    /// unmeasured branch, and the memory GATE never excludes anyone -- so a
+    /// provider that passed zero for the session's memory passed every arm.
+    /// It did, measured.
+    pub node_load: Vec<(String, f64, u64, u64)>,
     /// The storages this stand-in cluster offers, as that listing reports
-    /// them. `(name, content)` -- the content matters, because a storage that
-    /// cannot hold an image is not a placement candidate.
-    pub storages: Vec<(String, String)>,
+    /// them: `(node, name, content)`. The content matters, because a storage
+    /// that cannot hold an image is not a placement candidate; the node
+    /// matters because a pair is the unit of selection.
+    pub storages: Vec<(String, String, String)>,
     /// Answer the next N task-status polls with a 502. How a test says "the
     /// API blinked mid-wait" without breaking the operation itself.
     pub flake_next: u32,
@@ -118,6 +143,30 @@ pub struct State {
     pub listing_unreadable: bool,
 }
 
+/// A machine nobody placed sits on the stand-in cluster's primary node.
+///
+/// Spelled out rather than derived, because a derived `String::default()` is
+/// the EMPTY node -- and an empty node builds `/nodes//qemu/...`, which is a
+/// path no cluster answers and a fixture nobody notices is wrong.
+impl Default for Vm {
+    fn default() -> Self {
+        Vm {
+            node: "somenode".to_string(),
+            name: String::new(),
+            tags: String::new(),
+            running: false,
+            template: false,
+            pool: String::new(),
+            protection: false,
+            cores: None,
+            memory: None,
+            extra_disks: BTreeMap::new(),
+            diskless: false,
+            boot_storage: None,
+        }
+    }
+}
+
 pub struct MockPve {
     pub addr: SocketAddr,
     pub state: Arc<Mutex<State>>,
@@ -134,7 +183,22 @@ impl MockPve {
             storage_avail_bytes: 4 * 1024 * 1024 * 1024 * 1024,
             storage_avail_named: BTreeMap::new(),
             node: "somenode".to_string(),
-            storages: vec![(STORAGE.to_string(), "images,rootdir".to_string())],
+            // Both storages the suite names: the template's and the one
+            // sessions are configured onto. A cluster that does not offer a
+            // configured storage refuses placement, correctly, so a stand-in
+            // missing one tests the stand-in.
+            storages: vec![
+                (
+                    "somenode".to_string(),
+                    STORAGE.to_string(),
+                    "images,rootdir".to_string(),
+                ),
+                (
+                    "somenode".to_string(),
+                    "some-storage".to_string(),
+                    "rootdir,images".to_string(),
+                ),
+            ],
             flake_next: 0,
             task_seq: 1,
             ..State::default()
@@ -172,6 +236,7 @@ impl MockPve {
             s.vms.insert(
                 id,
                 Vm {
+                    node: "somenode".to_string(),
                     name: "stand-in-template".into(),
                     template: true,
                     pool: pool.to_string(),
@@ -196,6 +261,7 @@ impl MockPve {
             s.vms.insert(
                 id,
                 Vm {
+                    node: "somenode".to_string(),
                     name: "somebody-elses-session".into(),
                     template: false,
                     running: true,
@@ -386,6 +452,62 @@ task_timeout = "5s"
         self.with_state(|s| s.config_writes.clone())
     }
 
+    /// Which storage a machine's cloned disks were placed on, if the clone
+    /// was told.
+    pub fn boot_storage(&self, machine: &str) -> Option<String> {
+        let id: u32 = machine.parse().ok()?;
+        self.with_state(|s| s.vms.get(&id).and_then(|v| v.boot_storage.clone()))
+    }
+
+    /// Add a second node to this stand-in cluster, offering one storage.
+    ///
+    /// WITHOUT ONE, PLACEMENT CANNOT BE TESTED AT ALL: on a single node the
+    /// chosen node and the configured node are the same string, every call
+    /// built from either reaches the same path, and an implementation that
+    /// ignored the chooser entirely would pass every arm. Measured: four
+    /// mutants survived a suite of placement arms written on a one-node
+    /// cluster.
+    pub fn add_node(&self, node: &str, storage: &str, bytes: u64) {
+        self.add_node_with_memory(node, storage, bytes, 64u64 << 30);
+    }
+
+    /// The same, saying how much memory that node has.
+    ///
+    /// Needed because the memory GATE is the half of the rank that decides
+    /// whether a node can take a session at all, and a stand-in whose nodes
+    /// all have the same memory cannot exercise it.
+    pub fn add_node_with_memory(&self, node: &str, storage: &str, bytes: u64, maxmem: u64) {
+        self.with_state(|s| {
+            s.storages.push((
+                node.to_string(),
+                storage.to_string(),
+                "images,rootdir".to_string(),
+            ));
+            s.storage_avail_named.insert(storage.to_string(), bytes);
+            s.node_load.push((node.to_string(), 0.05, 1 << 30, maxmem));
+        });
+    }
+
+    /// Copy a template onto another node under the same name, with a new id,
+    /// as a real cluster holds per-node copies of one template.
+    pub fn copy_template_to(&self, template: &str, node: &str) -> String {
+        self.with_state(|s| {
+            let from: u32 = template.parse().expect("a template id");
+            let src = s.vms.get(&from).expect("the template exists").clone();
+            let id = (9000..=9099)
+                .find(|id| !s.vms.contains_key(id))
+                .expect("a free id");
+            s.vms.insert(
+                id,
+                Vm {
+                    node: node.to_string(),
+                    ..src
+                },
+            );
+            id.to_string()
+        })
+    }
+
     /// Make the hypervisor refuse to allocate a session disk even though its
     /// storage reports room. Machine 9012's case; see the handler.
     pub fn disk_allocation_fails(&self, yes: bool) {
@@ -502,20 +624,55 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
         // THE TYPE DECIDES WHAT IS LISTED, as it does on a real cluster.
         // Ignoring it meant a request for storages was answered with guests,
         // which no caller can tell from a cluster that offers no storage.
+        ("GET", ["cluster", "resources"]) if query.contains("type=node") => {
+            let rows: Vec<Value> = s
+                .node_load
+                .iter()
+                .map(|(node, cpu, mem, maxmem)| {
+                    json!({
+                        "type": "node", "id": format!("node/{node}"), "node": node,
+                        "status": "online", "cpu": cpu, "maxcpu": 8,
+                        "mem": mem, "maxmem": maxmem,
+                    })
+                })
+                .collect();
+            (200, json!({ "data": rows }))
+        }
+
         ("GET", ["cluster", "resources"]) if query.contains("type=storage") => {
             let rows: Vec<Value> = s
                 .storages
                 .iter()
-                .map(|(name, content)| {
-                    json!({
+                .map(|(node, name, content)| {
+                    // The real listing carries maxdisk and disk, and the
+                    // placement gate prices a pair from them. Derived from
+                    // the same figure the per-storage status route answers
+                    // with, so the two cannot disagree about one storage.
+                    let avail = s
+                        .storage_avail_named
+                        .get(name)
+                        .copied()
+                        .unwrap_or(s.storage_avail_bytes);
+                    let mut row = json!({
                         "type": "storage",
-                        "id": format!("storage/{}/{}", s.node, name),
-                        "node": s.node,
+                        "id": format!("storage/{node}/{name}"),
+                        "node": node,
                         "storage": name,
                         "content": content,
                         "status": "available",
                         "shared": 0,
-                    })
+                    });
+                    // ZERO MEANS "WILL NOT SAY", NOT "NOTHING LEFT". That is
+                    // what `storage_has(0)` means everywhere else here -- the
+                    // status route answers 500 for it -- and a listing that
+                    // reported 0 bytes free would turn a storage that cannot
+                    // report into one that is full. Different facts, and the
+                    // placement gate treats them differently on purpose.
+                    if avail > 0 {
+                        row["maxdisk"] = json!(avail);
+                        row["disk"] = json!(0);
+                    }
+                    row
                 })
                 .collect();
             (200, json!({ "data": rows }))
@@ -539,8 +696,10 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                         // The real listing carries the node, and a template
                         // map keyed by (name, node) cannot be built without
                         // it. A stand-in that omits a field the caller reads
-                        // tests the stand-in.
-                        "node": s.node,
+                        // tests the stand-in. Per MACHINE, not per cluster:
+                        // reporting one node for everything is what made the
+                        // placement arms pass against code that ignored it.
+                        "node": vm.node,
                         "status": if vm.running { "running" } else { "stopped" },
                         "template": if vm.template { 1 } else { 0 },
                         "type": "qemu",
@@ -550,7 +709,7 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             (200, json!({ "data": items }))
         }
 
-        ("POST", ["nodes", _node, "qemu", id, "clone"]) => {
+        ("POST", ["nodes", addressed_node, "qemu", id, "clone"]) => {
             let Some(source) = id.parse::<u32>().ok().and_then(|i| s.vms.get(&i).cloned()) else {
                 return (404, json!({"errors": "no such template"}));
             };
@@ -570,6 +729,9 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             }
             let vm = Vm {
                 name: form.get("name").cloned().unwrap_or_default(),
+                // A clone lands on the node the request was addressed to,
+                // which is how a chooser's decision becomes a fact.
+                node: addressed_node.to_string(),
                 tags: String::new(),
                 running: false,
                 template: false,
@@ -579,6 +741,9 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                 cores: source.cores,
                 memory: source.memory,
                 extra_disks: BTreeMap::new(),
+                // Where the full clone was told to put the disks; absent
+                // means it was not told, and they stay with the source.
+                boot_storage: form.get("storage").cloned().or(source.boot_storage.clone()),
                 // Inherited too: a clone of a diskless template is diskless.
                 diskless: source.diskless,
             };

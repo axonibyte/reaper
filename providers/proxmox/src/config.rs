@@ -120,9 +120,26 @@ pub fn from_table(table: &toml::Value) -> Result<Config, ConfigError> {
     // offers, which is never what someone meant to write, and finding that
     // out when a session is wanted is finding it out at the worst moment.
     let placement: Vec<Selector> = match raw.placement.as_deref() {
-        // ABSENT MEANS THE CONFIGURED NODE, so a site that has never heard of
-        // pooling keeps exactly the pool it had: every storage on its node.
-        None => vec![Selector::Node(raw.node.clone())],
+        // ABSENT MEANS EXACTLY WHERE SESSIONS ALREADY GO, which is the
+        // configured node AND the configured session storage -- not every
+        // storage that node offers.
+        //
+        // The difference is a silent regression and was nearly shipped as
+        // one: with the pool widened to the whole node, the chooser ranks
+        // every storage on it and a site that has always put sessions on one
+        // storage would start getting them on another, with nothing in its
+        // configuration changed. A pool is opt-in or it is a surprise.
+        //
+        // Where no session storage is set there is nothing to pin, so the
+        // node's storages are the pool, which is also what that site already
+        // had.
+        None => match raw.data_storage.as_deref() {
+            Some(storage) => vec![Selector::Pair(crate::placement::Pair {
+                node: raw.node.clone(),
+                storage: storage.to_string(),
+            })],
+            None => vec![Selector::Node(raw.node.clone())],
+        },
         Some([]) => {
             return Err(err(
                 "[proxmox].placement is an empty list, so no session could be \

@@ -167,6 +167,37 @@ pub trait Provider {
     /// fails -- they know the identifier, so leaking it would be carelessness.
     fn create(&self, req: &CreateRequest) -> Result<MachineRef>;
 
+    /// Where inside its own cluster this provider put the machine, in the
+    /// provider's own vocabulary, or `None` where the idea does not apply.
+    ///
+    /// CORE STORES THIS AND HANDS IT BACK; it never reads it. The string is
+    /// the provider's, and a provider that addresses a machine by its
+    /// location needs it on the record or a later verb cannot find the
+    /// machine again -- see `Session::node`.
+    ///
+    /// Defaulted, so a provider that places everything in one place need not
+    /// mention it.
+    fn placed_on(&self, _machine: &MachineRef) -> Option<String> {
+        None
+    }
+
+    /// Refuse if a RECORDED placement is one this provider no longer offers.
+    ///
+    /// A session's record says where its machine was put. Configuration can
+    /// move under it -- a place removed from the pool, a node taken out of
+    /// the cluster -- and then every per-machine call is addressed somewhere
+    /// that is no longer ours to address. The dangerous reply is not an
+    /// error: it is "no machine there by that name", which reads exactly
+    /// like a machine somebody already removed. Acting on that forgets a
+    /// session that is still running, or sends a destroy to whatever now
+    /// holds that identifier somewhere else.
+    ///
+    /// So this refuses, naming the place, and the operator decides. Default
+    /// `Ok` for a provider where the idea does not apply.
+    fn accepts_placement(&self, _placed_on: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Move the expiry. Implementations must preserve any other metadata the
     /// machine carries: this is a shared cluster and reaper is not the only
     /// thing that writes tags.

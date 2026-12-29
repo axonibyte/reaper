@@ -69,9 +69,11 @@ ca_file    = "~/.config/reaper/node-ca.pem"
 ```
 
 **`placement` is the set of places a session may be created**, written as
-selectors that compose. Omit it and it means `[{ node = <your node> }]` --
-every storage that node offers, which is the single-node pool reaper has
-always had. Three shapes, and they may be mixed:
+selectors that compose. Omit it and it means exactly where sessions already go: the pair of your
+`node` and your `data_storage`. Not every storage that node offers -- widening
+the pool is opt-in, so an existing site keeps placing sessions precisely where
+it always has. Where no `data_storage` is set there is nothing to pin, and the
+node's storages are the pool. Three shapes, and they may be mixed:
 
 ```toml
 placement = [
