@@ -295,6 +295,7 @@ fn session(name: &str, machine: &str) -> Session {
         ttl: Duration::from_secs(7200),
         synced_at: None,
         provider: Some("a-provider".to_string()),
+        node: Some("a-place".to_string()),
     }
 }
 
@@ -2110,4 +2111,64 @@ fn a_provider_without_diagnostics_says_so_rather_than_answering_ok() {
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].health, crate::provider::Health::Warn, "{f:?}");
     assert!(f[0].detail.contains("no diagnostics"), "{}", f[0].detail);
+}
+
+// --- a record written before reaper could place in more than one place -----
+
+/// THE READ IS THE MIGRATION, as ruled. A store on disk from before this
+/// field existed carries no `node`; it must load rather than refuse, and read
+/// as "nowhere stated" so the caller can supply the configured one.
+///
+/// This is the fixture for it: the old shape, byte for byte, with no `node`
+/// key anywhere in it.
+#[test]
+fn a_record_written_before_placement_existed_still_loads() {
+    let old = r#"{
+        "name": "a-session",
+        "project": "a-project",
+        "guest": "a-guest",
+        "template": "opaque",
+        "machine": "a-machine",
+        "address": "192.0.2.10",
+        "created_at": 1700000000,
+        "expires_at": 1700007200,
+        "ttl": 7200,
+        "provider": "a-provider"
+    }"#;
+    assert!(
+        !old.contains("node"),
+        "the fixture must be the OLD shape, or it proves nothing"
+    );
+    let s: Session = serde_json::from_str(old).expect("an old record still loads");
+    assert_eq!(s.name, "a-session");
+    assert_eq!(
+        s.node, None,
+        "absent must read as nowhere stated, never as a guess"
+    );
+    // And the other additive fields behave the same way, which is the
+    // precedent this one follows rather than invents.
+    assert_eq!(s.job, None);
+    assert_eq!(s.ready_at, None);
+}
+
+/// AND IT IS REWRITTEN ON ITS NEXT TOUCH. A record that loaded without a
+/// place, given one, serializes WITH it -- so the absence heals itself and
+/// no migration step has to be run or remembered.
+#[test]
+fn a_record_given_a_place_writes_it_back() {
+    let old = r#"{
+        "name": "a-session", "project": "p", "guest": "g", "template": "t",
+        "machine": "m", "created_at": 1700000000, "expires_at": 1700007200,
+        "ttl": 7200
+    }"#;
+    let mut s: Session = serde_json::from_str(old).expect("loads");
+    assert_eq!(s.node, None);
+
+    s.node = Some("somewhere".to_string());
+    let text = serde_json::to_string(&s).expect("writes");
+    assert!(text.contains("\"node\":\"somewhere\""), "{text}");
+
+    // Round trip: what was written reads back as what was set.
+    let again: Session = serde_json::from_str(&text).expect("reloads");
+    assert_eq!(again.node.as_deref(), Some("somewhere"));
 }

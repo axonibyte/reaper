@@ -20,7 +20,6 @@ pub mod placement;
 pub mod tags;
 pub mod templates;
 
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
@@ -74,6 +73,41 @@ impl Proxmox {
         &self.config.node
     }
 
+    /// Which node this machine is actually on.
+    ///
+    /// ASKED OF THE CLUSTER, NOT OF CONFIGURATION OR OF THE RECORD. Every
+    /// per-machine call is `/nodes/{node}/...`, and sending one to the wrong
+    /// node is not a miss: the reply is "no such machine", which reads
+    /// exactly like a machine somebody already destroyed. A `down` that
+    /// believes that forgets a session still running and still costing room.
+    ///
+    /// The listing is authoritative where a record is only a memory: it
+    /// follows a machine that was migrated between nodes by a hand this tool
+    /// never saw. That is worth one GET per operation -- these are already
+    /// multi-call network operations, and a cache that can go stale would
+    /// reintroduce exactly the failure above.
+    ///
+    /// A machine the listing does not show falls back to the configured node,
+    /// because that is the only node a single-node site has and the listing
+    /// is known to hide a configuration that exists on disk. The caller then
+    /// gets that node's own answer, which for a machine that is genuinely
+    /// gone is the honest "no such machine".
+    fn node_of(&self, id: u32) -> String {
+        let listed = self
+            .client
+            .get("/cluster/resources?type=vm")
+            .ok()
+            .and_then(|v| {
+                v.as_array().and_then(|rows| {
+                    rows.iter()
+                        .find(|r| r.get("vmid").and_then(Value::as_u64) == Some(u64::from(id)))
+                        .and_then(|r| r.get("node").and_then(Value::as_str))
+                        .map(str::to_string)
+                })
+            });
+        listed.unwrap_or_else(|| self.node().to_string())
+    }
+
     fn wait(&self, task: &Value) -> Result<()> {
         let upid = task.as_str().ok_or_else(|| ProviderError::Api {
             status: 200,
@@ -102,10 +136,10 @@ impl Proxmox {
     /// live machine as gone would drop the session that is the only convenient
     /// record of it.
     fn still_exists(&self, id: u32) -> Result<bool> {
-        match self
-            .client
-            .get(&format!("/nodes/{}/qemu/{id}/status/current", self.node()))
-        {
+        match self.client.get(&format!(
+            "/nodes/{}/qemu/{id}/status/current",
+            self.node_of(id)
+        )) {
             Ok(_) => Ok(true),
             Err(e @ (ProviderError::NotFound(_) | ProviderError::Unauthorized(_))) => {
                 let listed = self.occupied_in_range()?;
@@ -141,9 +175,10 @@ impl Proxmox {
     }
 
     fn is_running(&self, id: u32) -> Result<bool> {
-        let s = self
-            .client
-            .get(&format!("/nodes/{}/qemu/{id}/status/current", self.node()))?;
+        let s = self.client.get(&format!(
+            "/nodes/{}/qemu/{id}/status/current",
+            self.node_of(id)
+        ))?;
         Ok(s.get("status").and_then(Value::as_str) == Some("running"))
     }
 
@@ -171,7 +206,7 @@ impl Proxmox {
     fn tags_of(&self, id: u32) -> Result<String> {
         let cfg = self
             .client
-            .get(&format!("/nodes/{}/qemu/{id}/config", self.node()))?;
+            .get(&format!("/nodes/{}/qemu/{id}/config", self.node_of(id)))?;
         Ok(cfg
             .get("tags")
             .and_then(Value::as_str)
@@ -185,82 +220,215 @@ impl Proxmox {
     /// storage has no snapshots, so a clone is a byte-for-byte copy -- plus the
     /// blank pool disk. Those can land on different storages, so the need is
     /// totalled per storage and each is checked against its own free space.
-    fn check_room(&self, template: u32, data_disk_gb: Option<u32>) -> Result<()> {
-        let mut need: BTreeMap<String, u64> = BTreeMap::new();
+    /// Where this session should go, and which template to clone there.
+    ///
+    /// THIS IS THE CALL THAT MAKES A POOL A POOL. Everything under
+    /// `placement`, `discovery` and `templates` was tested library code that
+    /// nothing invoked until here; without it a site with free space on a
+    /// second node still refuses sessions, which is what it did all of
+    /// 2026-12-29 while 70% of the cluster's free space sat unreachable.
+    ///
+    /// The order is cal's: resolve the configured selectors against what the
+    /// cluster offers, drop pairs that cannot hold the session AT ALL, then
+    /// rank what survives by node load and take the least loaded. Disk is a
+    /// hard stop and load is a preference, and neither stands in for the
+    /// other.
+    fn choose(&self, template: u32, req: &CreateRequest) -> Result<(placement::Pair, u32)> {
+        let data_disk_gb = req.data_disk_gb;
+        // THE GUEST LISTING IS READ ONCE, UP FRONT, because two questions
+        // need it: which identifier the template has on each node, and how
+        // much memory a clone of it will want.
+        let vms = self.client.get("/cluster/resources?type=vm")?;
+        let storages = self.client.get("/cluster/resources?type=storage")?;
+        let found = discovery::pairs_from(&storages)
+            .map_err(|message| ProviderError::Api { status: 0, message })?;
+        let pool = placement::resolve(&self.config.placement, &found.pairs).map_err(|why| {
+            ProviderError::Refused(if found.pairs.is_empty() {
+                format!("{why} -- {}", found.why_empty())
+            } else {
+                why
+            })
+        })?;
 
-        let config = self
-            .client
-            .get(&format!("/nodes/{}/qemu/{template}/config", self.node()))?;
+        // What a session costs on the storage it lands on: the template's own
+        // disks plus the blank session disk. Priced once from the template,
+        // because a clone of it costs the same wherever it goes.
+        let cost = self.clone_cost(template, data_disk_gb)?;
+        let floor = u64::from(self.config.min_free_gb) * GIB;
+
+        // Free space per pair, from the same listing the pairs came from, so
+        // the figure and the candidate cannot disagree about which storage
+        // they describe.
+        let rows = storages.as_array().cloned().unwrap_or_default();
+        let room: Vec<(placement::Pair, placement::Room)> = pool
+            .iter()
+            .map(|pair| {
+                let free = rows
+                    .iter()
+                    .find(|r| {
+                        r.get("node").and_then(Value::as_str) == Some(pair.node.as_str())
+                            && r.get("storage").and_then(Value::as_str)
+                                == Some(pair.storage.as_str())
+                    })
+                    .and_then(|r| {
+                        let total = r.get("maxdisk").and_then(Value::as_u64)?;
+                        let used = r.get("disk").and_then(Value::as_u64)?;
+                        total.checked_sub(used)
+                    });
+                let state = match free {
+                    Some(free) => placement::Room::Free(free),
+                    None => placement::Room::Unreported,
+                };
+                (pair.clone(), state)
+            })
+            .collect();
+
+        let need = placement::Need {
+            template: cost,
+            session: 0,
+            floor,
+        };
+        let gated = placement::gate(&room, need).map_err(|why| {
+            // The gate is pure and cannot name a provider's configuration
+            // key. The caller can, and the refusal it replaced told people
+            // what to do about it -- losing that would make a clearer
+            // message less useful.
+            ProviderError::Refused(format!(
+                "{why}. Take a session down, or lower [proxmox].min_free_gb if you \
+                 mean to run it close"
+            ))
+        })?;
+        let survivors = match gated {
+            placement::Gate::Fit(pairs) => pairs,
+            placement::Gate::OnlyUnmeasured(pairs) => {
+                eprintln!(
+                    "reaper: no storage in the pool reported its free space; placing on {} \
+                     without checking there is room",
+                    pairs
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" or ")
+                );
+                pairs
+            }
+        };
+
+        // Node load decides among what fits. A failure to read it is not a
+        // failure to place: the pool already passed the hard gate, so the
+        // first survivor is a correct answer, just not the best one.
+        let chosen = match self.client.get("/cluster/resources?type=node") {
+            Err(e) => {
+                eprintln!(
+                    "reaper: node load could not be read ({e}); placing on the first pair \
+                     that fits rather than the least loaded"
+                );
+                survivors[0].clone()
+            }
+            Ok(nodes) => {
+                let load = Self::node_load(&nodes);
+                match placement::rank(&survivors, &load, Self::session_memory(req, &vms, template))
+                {
+                    Err(why) => return Err(ProviderError::Refused(why)),
+                    Ok(placement::Ranked::Measured(order)) => order[0].clone(),
+                    Ok(placement::Ranked::OnlyUnmeasured(order)) => order[0].clone(),
+                }
+            }
+        };
+
+        // The template on THAT node, by name. A bare identifier means
+        // something on exactly one node.
+        let map = templates::Templates::from_listing(&vms)
+            .map_err(|message| ProviderError::Api { status: 0, message })?;
+        let on_node = map
+            .resolve(&template.to_string(), &chosen.node)
+            .map_err(ProviderError::Refused)?;
+        Ok((chosen, on_node))
+    }
+
+    /// Every node's load, as `/cluster/resources?type=node` reports it.
+    ///
+    /// A node that carries none of the four figures is `Unreported` rather
+    /// than absent: measured on this cluster, a third node answers `online`
+    /// with no cpu, maxcpu, mem or maxmem at all, and the rank's own rule is
+    /// that a measured node beats a silent one.
+    fn node_load(nodes: &Value) -> Vec<(String, placement::NodeLoad)> {
+        nodes
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| {
+                let node = r.get("node").and_then(Value::as_str)?.to_string();
+                let load = match (
+                    r.get("cpu").and_then(Value::as_f64),
+                    r.get("mem").and_then(Value::as_u64),
+                    r.get("maxmem").and_then(Value::as_u64),
+                ) {
+                    (Some(cpu), Some(mem_used), Some(mem_total)) => placement::NodeLoad::Measured {
+                        cpu,
+                        mem_used,
+                        mem_total,
+                    },
+                    _ => placement::NodeLoad::Unreported,
+                };
+                Some((node, load))
+            })
+            .collect()
+    }
+
+    /// What a clone of this template costs on the storage it lands on.
+    fn clone_cost(&self, template: u32, data_disk_gb: Option<u32>) -> Result<u64> {
+        let config = self.client.get(&format!(
+            "/nodes/{}/qemu/{template}/config",
+            self.node_of(template)
+        ))?;
+        let mut total = 0u64;
         for (key, value) in config.as_object().into_iter().flatten() {
             if !is_disk_key(key) {
                 continue;
             }
             let Some(spec) = value.as_str() else { continue };
             match disk_storage_and_size(spec) {
-                Some((storage, bytes)) => *need.entry(storage).or_default() += bytes,
-                // A disk that cannot be priced must not silently cost zero:
-                // the whole check approves sessions on these numbers.
+                Some((_, bytes)) => total += bytes,
                 None if !spec.contains("media=cdrom") => eprintln!(
                     "reaper: could not price {key}={spec}; it is not counted toward the room this session needs"
                 ),
                 None => {}
             }
         }
-
-        if let (Some(gb), Some(storage)) = (data_disk_gb, self.config.data_storage.as_ref()) {
-            *need.entry(storage.clone()).or_default() += u64::from(gb) * GIB;
+        if let Some(gb) = data_disk_gb {
+            total += u64::from(gb) * GIB;
         }
-
-        let floor = u64::from(self.config.min_free_gb) * GIB;
-        for (storage, wanted) in need {
-            // A storage that cannot be queried and one that answers without a
-            // figure are the same thing here: we do not know. Both were not
-            // handled at first -- only the second -- so an offline storage
-            // refused the session while the comment below claimed it would not.
-            let reported = self
-                .client
-                .get(&format!("/nodes/{}/storage/{storage}/status", self.node()))
-                .ok()
-                .and_then(|status| status.get("avail").and_then(Value::as_u64));
-
-            let Some(avail) = reported else {
-                // Not knowing is not the same as knowing there is room, but
-                // refusing every session because one storage will not report
-                // itself would be worse. Say so and carry on.
-                eprintln!(
-                    "reaper: {storage} did not report its free space; \
-                     creating without checking there is room"
-                );
-                continue;
-            };
-
-            if avail < wanted + floor {
-                return Err(ProviderError::Refused(format!(
-                    "{storage} has {} free and this session needs {}, leaving less \
-                     than the {} floor. Take a session down, or lower \
-                     [proxmox].min_free_gb if you mean to run it close",
-                    gib(avail),
-                    gib(wanted),
-                    gib(floor),
-                )));
-            }
-        }
-        Ok(())
+        Ok(total)
     }
 
-    /// Choose an unused identifier inside the permitted range.
+    /// How much memory this session will want, in bytes.
     ///
-    /// Deliberately drawn from the range rather than from the API's
-    /// next-free-id endpoint, which knows nothing about which identifiers are
-    /// reaper's to use and would happily hand back one belonging to the wider
-    /// cluster.
+    /// THIS IS WHAT MAKES CAL'S AMENDMENT RUN. The rank gates on memory a
+    /// node cannot hold at all, and a gate handed zero admits everything --
+    /// so the figure has to be the real one or the rule is implemented and
+    /// switched off. It was switched off until this existed.
     ///
-    /// `avoid` carries identifiers this attempt has already been *told* are
-    /// taken. The cluster listing is the allocation view, and it is a very good
-    /// one, but it is not the filesystem: a configuration can sit on a node
-    /// that the listing does not show, and the only thing that ever finds out
-    /// is the clone that collides with it. Feeding that answer back is what
-    /// stops the next attempt choosing the same identifier again.
+    /// The request's own figure where it states one. Where it does not, the
+    /// clone inherits the TEMPLATE's memory, so that is the honest number
+    /// and it is already in the listing this call was given. Only when
+    /// neither is knowable is it zero, which admits every node -- a
+    /// deliberate last resort, since refusing every node over a figure
+    /// nobody stated would be worse.
+    fn session_memory(req: &CreateRequest, vms: &Value, template: u32) -> u64 {
+        if let Some(gb) = req.ram_gb {
+            return u64::from(gb) * GIB;
+        }
+        vms.as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .find(|r| r.get("vmid").and_then(Value::as_u64) == Some(u64::from(template)))
+            .and_then(|r| r.get("maxmem").and_then(Value::as_u64))
+            .unwrap_or(0)
+    }
+
     fn free_id_avoiding(&self, avoid: &[u32]) -> Result<u32> {
         // Every machine in range, whoever owns it. Identifiers are cluster-wide
         // in Proxmox, so an identifier held by another pool -- or by a template,
@@ -366,6 +534,56 @@ impl Provider for Proxmox {
         "proxmox"
     }
 
+    fn placed_on(&self, machine: &MachineRef) -> Option<String> {
+        let id = self.config.ids.check(machine).ok()?;
+        Some(self.node_of(id))
+    }
+
+    /// The pool's membership, read from the cluster, is what decides.
+    ///
+    /// NOT A STRING COMPARISON AGAINST CONFIGURATION. A node named in the
+    /// selectors but gone from the cluster is exactly the case that matters,
+    /// and only the listing can say so.
+    fn accepts_placement(&self, placed_on: &str) -> Result<()> {
+        let storages = self.client.get("/cluster/resources?type=storage")?;
+        let found = discovery::pairs_from(&storages)
+            .map_err(|message| ProviderError::Api { status: 0, message })?;
+        // EACH SELECTOR ON ITS OWN, not the pool as a whole.
+        //
+        // `resolve` refuses the entire set when ANY selector names something
+        // the cluster does not offer -- correct for building a pool, where a
+        // typo must not quietly shrink it. But this question is narrower: is
+        // the place this record names still one of ours? Resolving the whole
+        // set would answer "no" for a healthy node because an UNRELATED
+        // selector had gone bad, and send someone to the wrong fault while a
+        // live session waited.
+        let offered: Vec<placement::Pair> = self
+            .config
+            .placement
+            .iter()
+            .filter_map(|sel| placement::resolve(std::slice::from_ref(sel), &found.pairs).ok())
+            .flatten()
+            .collect();
+        if offered.iter().any(|p| p.node == placed_on) {
+            return Ok(());
+        }
+        let pool = offered;
+        Err(ProviderError::Refused(format!(
+            "this session was placed on {placed_on:?}, which the placement pool no \
+             longer offers -- it now offers {}. Acting on it would address a machine \
+             somewhere this reaper no longer manages, and \"no machine there\" is \
+             indistinguishable from one somebody already removed. Put {placed_on:?} \
+             back in [proxmox].placement, or take the session down from a reaper that \
+             still has it",
+            pool.iter()
+                .map(|p| p.node.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
+    }
+
     fn create(&self, req: &CreateRequest) -> Result<MachineRef> {
         // The template is an identifier too, and cloning *from* outside the
         // permitted range is just as wrong as cloning into it.
@@ -390,13 +608,15 @@ impl Provider for Proxmox {
             ));
         }
 
-        // Before anything is created, not after. A clone that runs a shared
-        // storage out of space takes down everything else living on it, and
-        // the failure arrives minutes in, with a half-copied disk to clean up.
-        // It depends on the template and the requested disk, not on which
-        // identifier is chosen, so it is asked once however many identifiers
-        // the loop below has to walk past.
-        self.check_room(template, req.data_disk_gb)?;
+        // WHERE, BEFORE ANYTHING EXISTS. The chooser resolves the configured
+        // pool against what the cluster offers, drops every pair that cannot
+        // hold this session, and ranks what survives by node load -- so a
+        // clone that would run a storage out of space is refused here rather
+        // than minutes in with a half-copied disk to clean up. It depends on
+        // the template and the requested disk, not on which identifier is
+        // chosen, so it is asked once however many identifiers the loop below
+        // walks past.
+        let (place, template) = self.choose(template, req)?;
 
         // An identifier the cluster listing shows as free can still have a
         // configuration file sitting on a node, and then the clone is refused
@@ -412,16 +632,27 @@ impl Provider for Proxmox {
 
             // pool is always sent. The credential can allocate nowhere else, and
             // omitting it produces a permission error that reads like a bug.
+            // THE CHOSEN STORAGE IS SENT, and without it the pair is
+            // decorative: a full clone with no `storage` copies each disk to
+            // whichever storage the TEMPLATE keeps it on, so the chooser
+            // could pick a pair and the machine would land somewhere else
+            // entirely -- and the room that was checked would not be the
+            // room that was used.
             let form = vec![
                 ("newid", id.to_string()),
                 ("name", sanitize_name(&req.name)),
                 ("pool", self.config.pool.clone()),
                 ("full", "1".to_string()),
+                ("storage", place.storage.clone()),
             ];
             let outcome = self
                 .client
                 .post_form(
-                    &format!("/nodes/{}/qemu/{template}/clone", self.node()),
+                    // The chosen node's own copy of the template, cloned on
+                    // that node. A bare identifier names a template on
+                    // exactly one node, which is why `choose` returned this
+                    // one rather than the configured one.
+                    &format!("/nodes/{}/qemu/{template}/clone", place.node),
                     &form,
                 )
                 // A node refuses a colliding identifier outright, before any
@@ -493,7 +724,7 @@ impl Provider for Proxmox {
         }
 
         if let Err(tag_failure) = self.client.put_form(
-            &format!("/nodes/{}/qemu/{id}/config", self.node()),
+            &format!("/nodes/{}/qemu/{id}/config", self.node_of(id)),
             &settings,
         ) {
             let cleanup = self.destroy(&machine);
@@ -537,14 +768,12 @@ impl Provider for Proxmox {
         // before, not longer, because it now ends on a call that touches no
         // storage.
         if let Some(gb) = req.data_disk_gb {
-            let storage = self.config.data_storage.as_ref().ok_or_else(|| {
-                ProviderError::Config(format!(
-                    "a {gb} GiB session disk was requested but [proxmox].data_storage \
-                     is not set, so there is nowhere to put it"
-                ))
-            })?;
+            // The pair's storage, not the configured one: the session disk
+            // belongs beside the clone it serves, and the chooser already
+            // proved this storage has room for both.
+            let storage = &place.storage;
             if let Err(disk_failure) = self.client.put_form(
-                &format!("/nodes/{}/qemu/{id}/config", self.node()),
+                &format!("/nodes/{}/qemu/{id}/config", self.node_of(id)),
                 &[(self.config.data_bus.as_str(), format!("{storage}:{gb}"))],
             ) {
                 let cleanup = self.destroy(&machine);
@@ -583,7 +812,7 @@ impl Provider for Proxmox {
         let updated = tags::with_expiry(&existing, at);
         self.client
             .put_form(
-                &format!("/nodes/{}/qemu/{id}/config", self.node()),
+                &format!("/nodes/{}/qemu/{id}/config", self.node_of(id)),
                 &[("tags", updated)],
             )
             .map_err(|e| self.disambiguate(id, e))?;
@@ -595,7 +824,7 @@ impl Provider for Proxmox {
         let task = self
             .client
             .post_form(
-                &format!("/nodes/{}/qemu/{id}/status/start", self.node()),
+                &format!("/nodes/{}/qemu/{id}/status/start", self.node_of(id)),
                 &[],
             )
             .map_err(|e| self.disambiguate(id, e))?;
@@ -607,7 +836,7 @@ impl Provider for Proxmox {
         let task = self
             .client
             .post_form(
-                &format!("/nodes/{}/qemu/{id}/status/stop", self.node()),
+                &format!("/nodes/{}/qemu/{id}/status/stop", self.node_of(id)),
                 &[],
             )
             .map_err(|e| self.disambiguate(id, e))?;
@@ -644,7 +873,7 @@ impl Provider for Proxmox {
         // destroying means.
         let task = self.client.delete(&format!(
             "/nodes/{}/qemu/{id}?purge=1&destroy-unreferenced-disks=1",
-            self.node()
+            self.node_of(id)
         ))?;
         self.wait(&task)
     }
@@ -653,7 +882,7 @@ impl Provider for Proxmox {
         let id = self.config.ids.check(machine)?;
         let path = format!(
             "/nodes/{}/qemu/{id}/agent/network-get-interfaces",
-            self.node()
+            self.node_of(id)
         );
 
         let data = match self.client.get(&path) {
@@ -947,7 +1176,7 @@ impl Provider for Proxmox {
             }
             match self
                 .client
-                .get(&format!("/nodes/{}/qemu/{id}/config", self.node()))
+                .get(&format!("/nodes/{}/qemu/{id}/config", self.node_of(id)))
             {
                 Ok(cfg) => {
                     let mut disks = 0;
@@ -1163,7 +1392,7 @@ impl Proxmox {
 
         let path = format!(
             "/nodes/{}/qemu/{id}/agent/network-get-interfaces",
-            self.node()
+            self.node_of(id)
         );
         match self.client.get(&path) {
             Err(ProviderError::Unauthorized(m)) => push(
