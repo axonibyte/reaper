@@ -263,6 +263,135 @@ pub fn gate(room: &[(Pair, Room)], need: Need) -> Result<Gate, String> {
     ))
 }
 
+/// What a node reported about its load, as `/cluster/resources?type=node`
+/// gives it.
+///
+/// MEASURED ON THIS CLUSTER, twice, 2026-12-29: `bass` and `mass` answer with
+/// `cpu`, `maxcpu`, `mem` and `maxmem`; `chamrox` answers `status: online` and
+/// carries none of the four. An online node that will not say how loaded it is
+/// is therefore a real state here, not a hypothesis, and it is the same shape
+/// as a storage that will not report its free space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NodeLoad {
+    Measured {
+        /// Fraction of the node's CPU in use, as Proxmox reports it: 0.0 to 1.0.
+        cpu: f64,
+        mem_used: u64,
+        mem_total: u64,
+    },
+    /// Online, and reporting no figures at all.
+    Unreported,
+}
+
+impl NodeLoad {
+    /// `(pressure, free memory)`, or `None` when the figures cannot be used.
+    ///
+    /// A figure that is not a number is not a measurement. A node reporting a
+    /// non-finite CPU, a zero total, or more memory used than it has is a
+    /// lying instrument rather than a loaded one, and taking it at face value
+    /// would put a NaN into the ordering, where `partial_cmp` has no answer
+    /// and a comparator built on `unwrap` panics.
+    fn usable(self) -> Option<(f64, u64)> {
+        match self {
+            NodeLoad::Unreported => None,
+            NodeLoad::Measured {
+                cpu,
+                mem_used,
+                mem_total,
+            } => {
+                if !cpu.is_finite() || !(0.0..=1.0).contains(&cpu) {
+                    return None;
+                }
+                if mem_total == 0 || mem_used > mem_total {
+                    return None;
+                }
+                let mem = mem_used as f64 / mem_total as f64;
+                // THE BOTTLENECK, cal's rule: a node is as available as its
+                // most constrained dimension. One full dimension sinks it,
+                // because a session needs both and an idle CPU cannot lend
+                // itself to a memory shortage.
+                Some((cpu.max(mem), mem_total - mem_used))
+            }
+        }
+    }
+}
+
+/// What survived the node gate, best first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ranked {
+    /// Nodes that reported, can hold the session, ordered least loaded first.
+    Measured(Vec<Pair>),
+    /// Nothing measured can hold it, and these never reported usable figures.
+    OnlyUnmeasured(Vec<Pair>),
+}
+
+/// Order the pairs that survived the disk gate by how loaded their node is,
+/// having first dropped any node whose free memory cannot hold the session.
+///
+/// TWO QUESTIONS, NOT ONE, and a percentage cannot answer both. "Is this node
+/// busy" is a ratio; "can it hold a 16 GiB guest at all" is an absolute. A
+/// node at 90% of 362 GiB is heavily loaded and still has 36 GiB free, which
+/// is room to spare. So memory gates on free bytes and then ranks on
+/// pressure, and the two never stand in for each other.
+///
+/// Pure, like `resolve` and `gate`: the figures arrive as an argument.
+pub fn rank(
+    pairs: &[Pair],
+    load: &[(String, NodeLoad)],
+    mem_needed: u64,
+) -> Result<Ranked, String> {
+    if pairs.is_empty() {
+        return Err(
+            "the node rank was given no pair to order, so nothing can be placed -- \
+                    gate the placement set on disk first"
+                .into(),
+        );
+    }
+
+    let mut fit: Vec<(f64, &Pair)> = Vec::new();
+    let mut short: Vec<(&Pair, u64)> = Vec::new();
+    let mut unmeasured: Vec<Pair> = Vec::new();
+
+    for pair in pairs {
+        let reported = load
+            .iter()
+            .find(|(node, _)| node == &pair.node)
+            .map(|(_, l)| *l);
+        // A node absent from the listing has reported nothing, which is the
+        // same state as one that reported nothing usable.
+        match reported.and_then(NodeLoad::usable) {
+            None => unmeasured.push(pair.clone()),
+            Some((_, free)) if free < mem_needed => short.push((pair, free)),
+            Some((pressure, _)) => fit.push((pressure, pair)),
+        }
+    }
+
+    if !fit.is_empty() {
+        // Ties keep the order the disk gate handed over, which is the
+        // resolver's deterministic one, so an unchanged cluster places the
+        // same way twice.
+        fit.sort_by(|a, b| a.0.total_cmp(&b.0));
+        return Ok(Ranked::Measured(
+            fit.into_iter().map(|(_, p)| p.clone()).collect(),
+        ));
+    }
+    if !unmeasured.is_empty() {
+        return Ok(Ranked::OnlyUnmeasured(unmeasured));
+    }
+
+    short.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let figures = short
+        .iter()
+        .map(|(p, free)| format!("{p} has {} free", gib(*free)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "no node has the memory for this session: it needs {} and {}",
+        gib(mem_needed),
+        figures
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +640,183 @@ mod tests {
         // CONTROL: the same gate admits a pair when the need is sane, or the
         // refusal above proves only that it refuses everything.
         assert!(gate(&[(pair("alpha", "bulk"), Room::Free(80 * GB))], need()).is_ok());
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn measured(cpu: f64, used_gb: u64, total_gb: u64) -> NodeLoad {
+        NodeLoad::Measured {
+            cpu,
+            mem_used: used_gb * GIB,
+            mem_total: total_gb * GIB,
+        }
+    }
+
+    /// The live cluster, read twice on 2026-12-29: two nodes with figures and
+    /// one online node carrying none of the four fields.
+    fn cluster() -> Vec<(String, NodeLoad)> {
+        vec![
+            ("bass".into(), measured(0.042, 88, 362)),
+            ("mass".into(), measured(0.0288, 11, 188)),
+            ("chamrox".into(), NodeLoad::Unreported),
+        ]
+    }
+
+    /// cal's rule: a node is as available as its MOST CONSTRAINED dimension.
+    /// Here A is nearly idle on CPU and three quarters full on memory, B the
+    /// other way round but less so. A weighted average would pick A; the
+    /// bottleneck picks B, because A has only a quarter of its memory left
+    /// and an idle CPU cannot lend itself to that.
+    #[test]
+    fn a_node_is_as_available_as_its_most_constrained_dimension() {
+        // THESE FIGURES ARE CHOSEN SO THE RULES DISAGREE, which an earlier
+        // pair did not: at (5%, 75%) and (40%, 30%) the bottleneck and a
+        // weighted average both pick the same node, so the arm passed against
+        // either and pinned neither. A mutant swapping one for the other
+        // survived it.
+        //   a: cpu 10%, mem 60%  -> bottleneck 60%, average 35%
+        //   b: cpu 50%, mem 30%  -> bottleneck 50%, average 40%
+        // The bottleneck picks b; an average would pick a.
+        let load = vec![
+            ("a".into(), measured(0.10, 60, 100)),
+            ("b".into(), measured(0.50, 30, 100)),
+        ];
+        let got = rank(&[pair("a", "s"), pair("b", "s")], &load, GIB).expect("both fit");
+        assert_eq!(got, Ranked::Measured(vec![pair("b", "s"), pair("a", "s")]));
+    }
+
+    /// A PERCENTAGE CANNOT ANSWER "WILL IT FIT". The busiest node here is the
+    /// one with room to spare: 90% of 362 GiB still leaves 36 GiB, and the
+    /// quiet node has 8 GiB in total. A rank on pressure alone places the
+    /// 16 GiB session where it cannot go.
+    #[test]
+    fn a_node_that_cannot_hold_the_session_is_out_however_quiet_it_is() {
+        let load = vec![
+            ("big".into(), measured(0.90, 326, 362)),
+            ("tiny".into(), measured(0.01, 1, 8)),
+        ];
+        let got = rank(&[pair("big", "s"), pair("tiny", "s")], &load, 16 * GIB)
+            .expect("the loaded node is the only one that fits");
+        assert_eq!(got, Ranked::Measured(vec![pair("big", "s")]));
+    }
+
+    /// The same precedent series two set for a silent storage, one level up:
+    /// a node that reported beats one that did not, and silence is taken only
+    /// when nothing measured can hold the session.
+    #[test]
+    fn a_node_that_reported_beats_one_that_did_not() {
+        let got = rank(
+            &[pair("chamrox", "s"), pair("mass", "s")],
+            &cluster(),
+            16 * GIB,
+        )
+        .expect("mass fits");
+        assert_eq!(got, Ranked::Measured(vec![pair("mass", "s")]));
+    }
+
+    #[test]
+    fn silence_is_taken_only_when_nothing_measured_can_hold_it() {
+        let got = rank(
+            &[pair("chamrox", "s"), pair("mass", "s")],
+            &cluster(),
+            4096 * GIB,
+        )
+        .expect("only the silent node is left");
+        assert_eq!(got, Ranked::OnlyUnmeasured(vec![pair("chamrox", "s")]));
+    }
+
+    /// A FIGURE THAT IS NOT A NUMBER IS NOT A MEASUREMENT. A NaN reaching the
+    /// comparator has no ordering, and `partial_cmp().unwrap()` panics on it;
+    /// these are refused as measurements rather than ranked.
+    #[test]
+    fn nonsense_figures_are_not_treated_as_a_measurement() {
+        for bad in [
+            NodeLoad::Measured {
+                cpu: f64::NAN,
+                mem_used: 1,
+                mem_total: 100,
+            },
+            NodeLoad::Measured {
+                cpu: f64::INFINITY,
+                mem_used: 1,
+                mem_total: 100,
+            },
+            NodeLoad::Measured {
+                cpu: 1.5,
+                mem_used: 1,
+                mem_total: 100,
+            },
+            NodeLoad::Measured {
+                cpu: -0.1,
+                mem_used: 1,
+                mem_total: 100,
+            },
+            NodeLoad::Measured {
+                cpu: 0.1,
+                mem_used: 1,
+                mem_total: 0,
+            },
+            NodeLoad::Measured {
+                cpu: 0.1,
+                mem_used: 200,
+                mem_total: 100,
+            },
+        ] {
+            assert_eq!(bad.usable(), None, "{bad:?} was taken as a measurement");
+            let got = rank(&[pair("n", "s")], &[("n".into(), bad)], 1).expect("falls back");
+            assert_eq!(got, Ranked::OnlyUnmeasured(vec![pair("n", "s")]), "{bad:?}");
+        }
+        // CONTROL: a sane figure IS usable, or the six above prove only that
+        // `usable` always answers None.
+        assert!(measured(0.5, 50, 100).usable().is_some());
+    }
+
+    /// A node the listing does not mention at all has reported nothing, which
+    /// is the same state as one that reported nothing usable.
+    #[test]
+    fn a_node_absent_from_the_listing_counts_as_unreported() {
+        let got = rank(&[pair("ghost", "s")], &cluster(), GIB).expect("falls back");
+        assert_eq!(got, Ranked::OnlyUnmeasured(vec![pair("ghost", "s")]));
+    }
+
+    #[test]
+    fn when_no_node_has_the_memory_the_refusal_names_each_figure() {
+        let e = rank(
+            &[pair("bass", "s"), pair("mass", "s")],
+            &cluster(),
+            4096 * GIB,
+        )
+        .expect_err("refuses");
+        assert!(e.contains("4096.0 GiB"), "the need is named: {e}");
+        assert!(e.contains("bass:s") && e.contains("mass:s"), "{e}");
+        // Most free BYTES first, which is NOT the least loaded node: bass is
+        // at 24.4% and mass at 6.3%, yet bass has 274 GiB free to mass's 177
+        // because it is the bigger machine. That inversion is the whole
+        // reason the memory gate reads absolutes and the rank reads ratios.
+        assert!(
+            e.find("bass:s") < e.find("mass:s"),
+            "largest free leads: {e}"
+        );
+    }
+
+    #[test]
+    fn an_empty_rank_input_is_refused_as_a_gate_failure() {
+        let e = rank(&[], &cluster(), GIB).expect_err("refuses");
+        assert!(e.contains("gate the placement set on disk first"), "{e}");
+    }
+
+    /// Determinism: an unchanged cluster places the same way twice, and ties
+    /// keep the order the disk gate handed over.
+    #[test]
+    fn equal_pressure_keeps_the_order_it_was_given() {
+        let load = vec![
+            ("x".into(), measured(0.2, 20, 100)),
+            ("y".into(), measured(0.2, 20, 100)),
+        ];
+        let pairs = [pair("y", "s"), pair("x", "s")];
+        let a = rank(&pairs, &load, GIB).expect("both fit");
+        let b = rank(&pairs, &load, GIB).expect("both fit");
+        assert_eq!(a, b);
+        assert_eq!(a, Ranked::Measured(vec![pair("y", "s"), pair("x", "s")]));
     }
 }
