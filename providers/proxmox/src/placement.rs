@@ -329,10 +329,26 @@ pub enum Ranked {
 /// having first dropped any node whose free memory cannot hold the session.
 ///
 /// TWO QUESTIONS, NOT ONE, and a percentage cannot answer both. "Is this node
-/// busy" is a ratio; "can it hold a 16 GiB guest at all" is an absolute. A
-/// node at 90% of 362 GiB is heavily loaded and still has 36 GiB free, which
-/// is room to spare. So memory gates on free bytes and then ranks on
-/// pressure, and the two never stand in for each other.
+/// busy" is a ratio; "can it hold a 16 GiB guest at all" is an absolute.
+///
+/// THE TWO DISAGREE ON THIS CLUSTER, measured from
+/// `/cluster/resources?type=node` on 2026-12-29 and read twice:
+///
+/// | node | cpu | mem used | mem total | ratio | free |
+/// |------|-----|----------|-----------|-------|------|
+/// | bass | 4.20% | 88.3 GiB | 362.0 GiB | 24.4% | 274 GiB |
+/// | mass | 2.88% | 11.8 GiB | 188.9 GiB |  6.3% | 177 GiB |
+///
+/// `mass` is the quieter node by a factor of four and `bass` has 97 GiB more
+/// room, because it is the bigger machine. A rank on pressure alone sends a
+/// large session to the node with less space for it. So memory gates on free
+/// BYTES and then ranks on the ratio, and the two never stand in for each
+/// other.
+///
+/// EXACTLY ENOUGH FITS. "Cannot hold the session" means short, not equal; a
+/// gate refusing the exact fit would reject a node with precisely the room
+/// asked for, which is the commonest shape when a session is sized to what is
+/// left.
 ///
 /// Pure, like `resolve` and `gate`: the figures arrive as an argument.
 pub fn rank(
@@ -797,6 +813,35 @@ mod tests {
             e.find("bass:s") < e.find("mass:s"),
             "largest free leads: {e}"
         );
+    }
+
+    /// THE BOUNDARY, WHICH TWENTY-TWO CELLS DID NOT PIN. fable drove
+    /// `free <= mem_needed` against `<` in post-merge review and it survived
+    /// every arm: nothing said whether a node with EXACTLY enough memory
+    /// fits. It does -- "cannot hold the session" means short, not equal --
+    /// and a gate that refused the exact fit would reject a node that has
+    /// precisely the room asked for, which is the commonest shape when a
+    /// session is sized to what is left.
+    #[test]
+    fn a_node_with_exactly_the_memory_needed_fits_and_one_byte_less_does_not() {
+        let need = 16 * GIB;
+        // mem_total - mem_used is exactly `need`.
+        let exact = NodeLoad::Measured {
+            cpu: 0.10,
+            mem_used: 100 * GIB,
+            mem_total: 100 * GIB + need,
+        };
+        let got = rank(&[pair("n", "s")], &[("n".into(), exact)], need).expect("exact fits");
+        assert_eq!(got, Ranked::Measured(vec![pair("n", "s")]));
+
+        // One byte short is short, and refuses rather than ranking.
+        let short = NodeLoad::Measured {
+            cpu: 0.10,
+            mem_used: 100 * GIB,
+            mem_total: 100 * GIB + need - 1,
+        };
+        let e = rank(&[pair("n", "s")], &[("n".into(), short)], need).expect_err("one byte short");
+        assert!(e.contains("no node has the memory"), "{e}");
     }
 
     #[test]
