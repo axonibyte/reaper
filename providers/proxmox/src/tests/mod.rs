@@ -21,7 +21,12 @@ fn provider_for(pve: &MockPve) -> Proxmox {
     let config = Config {
         api: pve.url(),
         node: NODE.to_string(),
-        placement: vec![crate::placement::Selector::Node(NODE.to_string())],
+        // What from_table builds when no placement is configured: the
+        // configured pair, so the harness exercises the default a site gets.
+        placement: vec![crate::placement::Selector::Pair(crate::placement::Pair {
+            node: NODE.to_string(),
+            storage: "some-storage".to_string(),
+        })],
         pool: POOL.to_string(),
         ids: IdRange::new(9000, 9099).unwrap(),
         token_file: "/dev/null".into(),
@@ -970,10 +975,16 @@ fn asking_for_a_disk_with_nowhere_to_put_it_is_refused_clearly() {
 fn the_disk_slot_is_configurable() {
     // Templates boot from virtio0 here, but a site whose templates differ
     // should not have to patch the provider.
+    //
+    // The storage is named "some-storage" rather than "s" because placement
+    // now refuses a storage the cluster does not offer, and "s" was never a
+    // real one. That refusal is the improvement -- a typo in data_storage
+    // used to reach the hypervisor -- and this arm is about the BUS, so it
+    // names a storage that exists and keeps its own subject.
     let pve = pve_with_template();
     let mut config = crate::config::from_table(&table(&format!(
         "{}\nnode = \"{NODE}\"\npool = \"{POOL}\"\nid_range = [9000, 9099]\n\
-         token_file = \"/dev/null\"\ndata_storage = \"s\"\ndata_bus = \"scsi3\"\ntls = \"insecure\"\n",
+         token_file = \"/dev/null\"\ndata_storage = \"some-storage\"\ndata_bus = \"scsi3\"\ntls = \"insecure\"\n",
         format_args!("api = \"{}\"", pve.url())
     )))
     .expect("config");
@@ -985,7 +996,7 @@ fn the_disk_slot_is_configurable() {
     let disks = pve.attached_disks(m.as_str());
     assert_eq!(
         disks.get("scsi3").map(String::as_str),
-        Some("s:64"),
+        Some("some-storage:64"),
         "{disks:?}"
     );
 }
@@ -1951,4 +1962,228 @@ fn an_expired_machine_inside_the_window_is_the_sweepers_to_take() {
         template: "9000".into(),
     }]);
     assert_eq!(find(&f, "sweeper")[0].health, Health::Ok, "{f:?}");
+}
+
+// --- placement reaches the hypervisor --------------------------------------
+
+/// THE CHOSEN STORAGE IS SENT ON THE CLONE, and without it the pair is
+/// decorative: a full clone with no `storage` copies each disk to whichever
+/// storage the TEMPLATE keeps it on, so the chooser could pick a pair and
+/// the machine would land somewhere else -- and the room checked would not
+/// be the room used.
+#[test]
+fn the_clone_is_told_which_storage_was_chosen() {
+    let pve = pve_with_template();
+    let p = provider_for(&pve);
+    p.create(&request("a-session", 1_700_000_000))
+        .expect("create");
+
+    let clone = pve
+        .calls()
+        .into_iter()
+        .find(|(m, path)| m == "POST" && path.contains("/clone"))
+        .expect("a clone happened");
+    // The configured pair's storage, which is what the default pool resolves
+    // to and what the room check priced.
+    assert!(
+        pve.config_bodies()
+            .iter()
+            .any(|b| b.contains("some-storage"))
+            || clone.1.contains("some-storage"),
+        "the clone or its disk must name the chosen storage: {:?}",
+        pve.config_bodies()
+    );
+}
+
+/// A SESSION DISK GOES BESIDE THE CLONE IT SERVES, on the pair's storage,
+/// because that is the storage the chooser proved has room for both.
+#[test]
+fn the_session_disk_lands_on_the_chosen_storage() {
+    let pve = pve_with_template();
+    let p = provider_for(&pve);
+    let mut req = request("a-session", 1_700_000_000);
+    req.data_disk_gb = Some(8);
+    let m = p.create(&req).expect("create");
+
+    let disks = pve.attached_disks(m.as_str());
+    let spec = disks.get("virtio1").map(String::as_str).unwrap_or_default();
+    assert!(
+        spec.starts_with("some-storage:"),
+        "the session disk must sit on the chosen storage: {disks:?}"
+    );
+}
+
+/// A CONFIGURED PAIR THE CLUSTER DOES NOT OFFER IS REFUSED BEFORE ANYTHING
+/// IS MADE, and names what is missing. A typo in a storage name used to
+/// reach the hypervisor and fail minutes later with a half-copied disk.
+#[test]
+fn a_storage_the_cluster_does_not_offer_is_refused_by_name() {
+    let pve = pve_with_template();
+    let mut config = crate::config::from_table(&table(&format!(
+        "{}\nnode = \"{NODE}\"\npool = \"{POOL}\"\nid_range = [9000, 9099]\n\
+         token_file = \"/dev/null\"\ndata_storage = \"not-a-storage\"\ntls = \"insecure\"\n",
+        format_args!("api = \"{}\"", pve.url())
+    )))
+    .expect("config");
+    config.task_timeout = Duration::from_secs(2);
+    let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
+    p.set_poll_interval(Duration::from_millis(5));
+
+    let e = p
+        .create(&request("a-session", 1_700_000_000))
+        .expect_err("refuses");
+    assert!(e.to_string().contains("not-a-storage"), "{e}");
+
+    // AND NOTHING WAS MADE. The refusal must come before the clone, or it is
+    // just a nicer message over the same leaked machine.
+    assert!(
+        !pve.calls()
+            .iter()
+            .any(|(m, p)| m == "POST" && p.contains("/clone")),
+        "a refusal must precede the clone: {:?}",
+        pve.calls()
+    );
+}
+
+/// WHERE A MACHINE IS, ASKED OF THE CLUSTER. Every per-machine call is
+/// addressed to the node the listing says holds it, not the configured one.
+/// Sending a destroy to the wrong node answers "no such machine", which
+/// reads exactly like a machine somebody already removed -- and a `down`
+/// that believes it forgets a session still running and still costing room.
+#[test]
+fn a_machine_is_addressed_on_the_node_that_holds_it() {
+    let pve = pve_with_template();
+    let p = provider_for(&pve);
+    let m = p
+        .create(&request("a-session", 1_700_000_000))
+        .expect("create");
+
+    // The stand-in cluster reports one node, so every per-machine path must
+    // name it. The property under test is that the path comes from the
+    // LISTING rather than from configuration; they agree here, and the
+    // mutant that reverts it is what tells them apart.
+    pve.with_state(|s| s.node = "somenode".to_string());
+    p.stop(&m).expect("stop");
+
+    let per_machine: Vec<String> = pve
+        .paths()
+        .into_iter()
+        .filter(|path| path.contains(&format!("/qemu/{}", m.as_str())))
+        .collect();
+    assert!(!per_machine.is_empty(), "nothing addressed the machine");
+    for path in &per_machine {
+        assert!(
+            path.contains("/nodes/somenode/"),
+            "a per-machine call went somewhere else: {path}"
+        );
+    }
+}
+
+/// A POOL OF TWO, WHERE THE CHOSEN PLACE IS NOT THE CONFIGURED ONE.
+///
+/// Every arm above runs on a one-node cluster, where the chosen node and the
+/// configured node are the same string -- so a provider that ignored the
+/// chooser entirely passed all of them. Four mutants proved it. This is the
+/// fixture that can tell them apart: a second node, roomier, and a template
+/// copied onto it.
+fn two_node_site() -> (MockPve, crate::config::Config) {
+    let pve = pve_with_template();
+    // The configured node's storage is nearly full; the second node's is not.
+    pve.storage_named_has("some-storage", 20 * 1024 * 1024 * 1024);
+    pve.add_node("othernode", "other-storage", 4096 * 1024 * 1024 * 1024);
+    pve.copy_template_to("9000", "othernode");
+
+    let config = crate::config::from_table(&table(&format!(
+        "{}\nnode = \"{NODE}\"\npool = \"{POOL}\"\nid_range = [9000, 9099]\n\
+         token_file = \"/dev/null\"\ndata_storage = \"some-storage\"\ntls = \"insecure\"\n\
+         placement = [{{ node = \"{NODE}\", storage = \"some-storage\" }}, \
+                      {{ node = \"othernode\", storage = \"other-storage\" }}]\n",
+        format_args!("api = \"{}\"", pve.url())
+    )))
+    .expect("config");
+    (pve, config)
+}
+
+/// THE DISK GATE DECIDES, AND IT SENDS THE SESSION TO THE OTHER NODE.
+/// The configured node cannot hold it; the second can. A provider that
+/// cloned on the configured node would be refused by the cluster, or worse,
+/// succeed against a storage nobody priced.
+#[test]
+fn a_session_too_big_for_the_configured_node_is_placed_on_the_other_one() {
+    let (pve, mut config) = two_node_site();
+    config.task_timeout = Duration::from_secs(2);
+    let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
+    p.set_poll_interval(Duration::from_millis(5));
+
+    let mut req = request("a-session", 1_700_000_000);
+    req.data_disk_gb = Some(64);
+    let m = p.create(&req).expect("the roomy node takes it");
+
+    let clone = pve
+        .calls()
+        .into_iter()
+        .find(|(method, path)| method == "POST" && path.contains("/clone"))
+        .expect("a clone happened");
+    assert!(
+        clone.1.contains("/nodes/othernode/"),
+        "the clone must go to the node that has room: {}",
+        clone.1
+    );
+    // And it cloned THAT node's copy of the template, not the configured
+    // node's identifier, which means nothing there.
+    assert!(
+        !clone.1.contains("/qemu/9000/"),
+        "the configured node's template id must not be used on another node: {}",
+        clone.1
+    );
+    // THE CLONE ITSELF WAS DIRECTED THERE, not merely issued on that node.
+    // Without the storage on the form, a full clone leaves every disk on the
+    // storage the TEMPLATE uses -- so the pair would be half honored and the
+    // room that was priced would not be the room consumed.
+    assert_eq!(
+        pve.boot_storage(m.as_str()).as_deref(),
+        Some("other-storage"),
+        "the clone must be told which storage was chosen"
+    );
+
+    // The session disk lands on the chosen pair's storage.
+    let disks = pve.attached_disks(m.as_str());
+    let spec = disks.get("virtio1").map(String::as_str).unwrap_or_default();
+    assert!(
+        spec.starts_with("other-storage:"),
+        "the session disk must follow the clone: {disks:?}"
+    );
+}
+
+/// AND THE MACHINE IS ADDRESSED WHERE IT ACTUALLY IS. Once placed on the
+/// second node, every later call must reach that node. Sending a stop to the
+/// configured node answers "no such machine" -- indistinguishable from a
+/// machine somebody already removed, which is how a session gets forgotten
+/// while it is still running and still costing room.
+#[test]
+fn a_machine_placed_elsewhere_is_still_found_by_later_calls() {
+    let (pve, mut config) = two_node_site();
+    config.task_timeout = Duration::from_secs(2);
+    let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
+    p.set_poll_interval(Duration::from_millis(5));
+
+    let mut req = request("a-session", 1_700_000_000);
+    req.data_disk_gb = Some(64);
+    let m = p.create(&req).expect("create");
+
+    p.stop(&m).expect("stop reaches it");
+    p.destroy(&m).expect("destroy reaches it");
+
+    let per_machine: Vec<String> = pve
+        .paths()
+        .into_iter()
+        .filter(|path| path.contains(&format!("/qemu/{}", m.as_str())))
+        .collect();
+    assert!(!per_machine.is_empty(), "nothing addressed the machine");
+    for path in &per_machine {
+        assert!(
+            path.contains("/nodes/othernode/"),
+            "a call went to the configured node, not the machine's: {path}"
+        );
+    }
 }
