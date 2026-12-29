@@ -15,6 +15,7 @@ pub mod ids;
 /// it ever being compiled into a shipped binary.
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+pub mod placement;
 pub mod tags;
 
 use std::collections::BTreeMap;
