@@ -90,6 +90,16 @@ pub struct State {
     /// neighbour stays roomy -- without this, an accounting bug that summed
     /// everything against one figure would pass every test.
     pub storage_avail_named: BTreeMap<String, u64>,
+    /// The node this stand-in cluster reports itself as.
+    ///
+    /// The per-VM routes match any node in the path, so nothing needed one
+    /// until `/cluster/resources?type=storage` had to say which node a
+    /// storage sits on.
+    pub node: String,
+    /// The storages this stand-in cluster offers, as that listing reports
+    /// them. `(name, content)` -- the content matters, because a storage that
+    /// cannot hold an image is not a placement candidate.
+    pub storages: Vec<(String, String)>,
     /// Answer the next N task-status polls with a 502. How a test says "the
     /// API blinked mid-wait" without breaking the operation itself.
     pub flake_next: u32,
@@ -123,6 +133,8 @@ impl MockPve {
             disk_allocation_fails: false,
             storage_avail_bytes: 4 * 1024 * 1024 * 1024 * 1024,
             storage_avail_named: BTreeMap::new(),
+            node: "somenode".to_string(),
+            storages: vec![(STORAGE.to_string(), "images,rootdir".to_string())],
             flake_next: 0,
             task_seq: 1,
             ..State::default()
@@ -487,6 +499,28 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
     match (method, seg) {
         ("GET", ["version"]) => (200, json!({"data": {"version": "9.1.4", "release": "9.1"}})),
 
+        // THE TYPE DECIDES WHAT IS LISTED, as it does on a real cluster.
+        // Ignoring it meant a request for storages was answered with guests,
+        // which no caller can tell from a cluster that offers no storage.
+        ("GET", ["cluster", "resources"]) if query.contains("type=storage") => {
+            let rows: Vec<Value> = s
+                .storages
+                .iter()
+                .map(|(name, content)| {
+                    json!({
+                        "type": "storage",
+                        "id": format!("storage/{}/{}", s.node, name),
+                        "node": s.node,
+                        "storage": name,
+                        "content": content,
+                        "status": "available",
+                        "shared": 0,
+                    })
+                })
+                .collect();
+            (200, json!({ "data": rows }))
+        }
+
         ("GET", ["cluster", "resources"]) => {
             let _ = query;
             if s.listing_unreadable {
@@ -502,6 +536,11 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                         "name": vm.name,
                         "tags": vm.tags,
                         "pool": vm.pool,
+                        // The real listing carries the node, and a template
+                        // map keyed by (name, node) cannot be built without
+                        // it. A stand-in that omits a field the caller reads
+                        // tests the stand-in.
+                        "node": s.node,
                         "status": if vm.running { "running" } else { "stopped" },
                         "template": if vm.template { 1 } else { 0 },
                         "type": "qemu",

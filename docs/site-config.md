@@ -57,6 +57,7 @@ node       = "somenode"
 pool       = "a/pool"
 id_range   = [9000, 9099]
 token_file = "~/.config/reaper/token"
+placement  = [{ node = "somenode" }]   # which (node, storage) pairs sessions may go on
 data_storage = "some-storage"  # where each session's blank pool disk is made
 min_free_gb  = 10              # room to leave on a storage after a session takes its share
 task_timeout = "10m"           # how long to wait on a clone or a destroy
@@ -66,6 +67,40 @@ data_bus     = "virtio1"       # which slot it hangs on; templates boot from vir
 tls        = "ca-file"       # webpki | ca-file | insecure
 ca_file    = "~/.config/reaper/node-ca.pem"
 ```
+
+**`placement` is the set of places a session may be created**, written as
+selectors that compose. Omit it and it means `[{ node = <your node> }]` --
+every storage that node offers, which is the single-node pool reaper has
+always had. Three shapes, and they may be mixed:
+
+```toml
+placement = [
+  { node = "nodeA" },                         # every storage nodeA offers
+  { node = "nodeB", storage = "fast-nvme" },  # exactly that pair
+  { storage = "shared-bulk" },                # that storage, on whichever nodes have it
+]
+```
+
+A bare storage name spans nodes, which is why a *pair* is the unit of
+selection rather than a node: `shared-bulk` on two nodes is two different
+places and naming it selects both.
+
+Names are yours. reaper holds no list of nodes or storages; it asks the
+cluster which pairs actually exist -- a storage is a candidate only where its
+node has it enabled, active, and able to hold a VM image -- and resolves your
+selectors against that. **A selector naming something the cluster does not
+offer is refused, not skipped**: a pool quietly smaller than the one you wrote
+places everything on the survivors and never says why.
+
+An entry naming neither a node nor a storage would select everything, so it is
+refused when the configuration loads rather than at the first session. An empty
+list is refused too, and says so differently from an omitted key: one means
+"nowhere", the other means "here".
+
+`reaper doctor` prints the pool your selectors resolve to and checks that every
+registered guest's template exists on every node in it. Run it after editing
+this key -- a template that has not been copied to the second node is the one
+failure that makes a wider pool refuse exactly the sessions it was widened for.
 
 **`max_concurrent` counts sessions on the provider**, not sessions in your own
 session file. The things a cap protects -- identifiers and storage -- belong to

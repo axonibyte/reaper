@@ -21,6 +21,7 @@ fn provider_for(pve: &MockPve) -> Proxmox {
     let config = Config {
         api: pve.url(),
         node: NODE.to_string(),
+        placement: vec![crate::placement::Selector::Node(NODE.to_string())],
         pool: POOL.to_string(),
         ids: IdRange::new(9000, 9099).unwrap(),
         token_file: "/dev/null".into(),
@@ -943,6 +944,7 @@ fn a_template_that_carries_its_own_disk_gets_no_second_one() {
 fn asking_for_a_disk_with_nowhere_to_put_it_is_refused_clearly() {
     let pve = pve_with_template();
     let mut config = Config {
+        placement: vec![crate::placement::Selector::Node("pve".into())],
         api: pve.url(),
         node: NODE.to_string(),
         pool: POOL.to_string(),
@@ -1363,6 +1365,7 @@ fn refusing_a_disk_with_nowhere_to_put_it_creates_nothing() {
     // that makes anything.
     let pve = pve_with_template();
     let mut config = Config {
+        placement: vec![crate::placement::Selector::Node("pve".into())],
         api: pve.url(),
         node: NODE.to_string(),
         pool: POOL.to_string(),
@@ -1546,6 +1549,7 @@ fn a_wrong_token_is_refused_by_the_stand_in() {
     // token value would have passed the whole suite.
     let pve = pve_with_template();
     let mut config = Config {
+        placement: vec![crate::placement::Selector::Node("pve".into())],
         api: pve.url(),
         node: NODE.to_string(),
         pool: POOL.to_string(),
