@@ -8,6 +8,7 @@
 //! The contract this satisfies is written out in `docs/providers.md`.
 
 pub mod config;
+pub mod discovery;
 pub mod http;
 pub mod ids;
 /// A stand-in API for tests. Behind a feature so that other crates -- the CLI,
@@ -17,6 +18,7 @@ pub mod ids;
 pub mod mock;
 pub mod placement;
 pub mod tags;
+pub mod templates;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -989,6 +991,101 @@ impl Provider for Proxmox {
                         self.disambiguate(id, e)
                     ),
                 ),
+            }
+        }
+
+        // Stage 3b: the placement pool, resolved against what the cluster
+        // actually offers.
+        //
+        // REPORTED BEFORE IT IS USED, deliberately. The create path still
+        // places on the configured node; this stage exists so an operator can
+        // see the pool their selectors resolve to, and whether every template
+        // they need exists on every node in it, BEFORE anything switches over.
+        // A configuration key whose effect cannot be observed until it changes
+        // behavior is one nobody can verify in advance.
+        match self.client.get("/cluster/resources?type=storage") {
+            Err(e) => push(
+                "placement",
+                Health::Warn,
+                format!(
+                    "the storage listing could not be read, so the placement pool cannot be \
+                 resolved: {e}"
+                ),
+            ),
+            Ok(listing) => {
+                let found = crate::discovery::pairs_from(&listing);
+                match found {
+                    Err(why) => push("placement", Health::Fail, why),
+                    Ok(found) => {
+                        for (what, why) in &found.skipped {
+                            push(
+                                "placement",
+                                Health::Warn,
+                                format!("{what} is not a placement candidate: {why}"),
+                            );
+                        }
+                        match crate::placement::resolve(&self.config.placement, &found.pairs) {
+                            Err(why) => push(
+                                "placement",
+                                Health::Fail,
+                                if found.pairs.is_empty() {
+                                    format!("{why} -- {}", found.why_empty())
+                                } else {
+                                    why
+                                },
+                            ),
+                            Ok(pool) => {
+                                push(
+                                    "placement",
+                                    Health::Ok,
+                                    format!(
+                                        "the placement pool resolves to {}",
+                                        pool.iter()
+                                            .map(|p| p.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                );
+                                // EVERY TEMPLATE ON EVERY NODE IN THE POOL,
+                                // because a pool whose second node lacks a
+                                // template is a pool that will refuse exactly
+                                // the sessions it was widened to allow.
+                                let nodes: std::collections::BTreeSet<&str> =
+                                    pool.iter().map(|p| p.node.as_str()).collect();
+                                match self.client.get("/cluster/resources?type=vm") {
+                                    Err(e) => push(
+                                        "placement",
+                                        Health::Warn,
+                                        format!(
+                                            "the guest listing could not be read, so templates \
+                                         cannot be checked across the pool: {e}"
+                                        ),
+                                    ),
+                                    Ok(vms) => {
+                                        match crate::templates::Templates::from_listing(&vms) {
+                                            Err(why) => push("placement", Health::Fail, why),
+                                            Ok(map) => {
+                                                for g in guests {
+                                                    for node in &nodes {
+                                                        match map.resolve(&g.template, node) {
+                                                        Ok(v) => push("placement", Health::Ok, format!(
+                                                            "guest {}: template {} is {v} on {node}",
+                                                            g.name, g.template
+                                                        )),
+                                                        Err(why) => push("placement", Health::Fail, format!(
+                                                            "guest {}: {why}", g.name
+                                                        )),
+                                                    }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
