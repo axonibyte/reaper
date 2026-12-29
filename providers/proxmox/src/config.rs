@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::placement::Selector;
 use reaper_core::duration as dur;
 use reaper_core::paths::expand_tilde;
 use serde::Deserialize;
@@ -29,6 +30,16 @@ pub enum Tls {
 pub struct Config {
     pub api: String,
     pub node: String,
+    /// The (node, storage) pairs a session may be placed on, as selectors.
+    ///
+    /// DEFAULTS TO THE CONFIGURED NODE, so a site that has never heard of
+    /// pooling behaves exactly as before: `[{node}]` selects every storage
+    /// that node offers, which is the single-node pool it already had.
+    ///
+    /// NO NODE OR STORAGE NAME IS IN THIS TOOL. A site names its own; reaper
+    /// discovers which of them the cluster actually offers and resolves these
+    /// against that.
+    pub placement: Vec<Selector>,
     pub pool: String,
     pub ids: IdRange,
     pub token_file: PathBuf,
@@ -69,9 +80,17 @@ impl std::error::Error for ConfigError {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawSelector {
+    node: Option<String>,
+    storage: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Raw {
     api: String,
     node: String,
+    placement: Option<Vec<RawSelector>>,
     pool: String,
     id_range: [u32; 2],
     token_file: String,
@@ -95,6 +114,33 @@ pub fn from_table(table: &toml::Value) -> Result<Config, ConfigError> {
 
     let api = raw.api.trim_end_matches('/').to_string();
     check_endpoint(&api).map_err(err)?;
+
+    // THE SELECTORS ARE VALIDATED AT LOAD, not at the first session. A
+    // placement entry naming neither half selects everything the cluster
+    // offers, which is never what someone meant to write, and finding that
+    // out when a session is wanted is finding it out at the worst moment.
+    let placement: Vec<Selector> = match raw.placement.as_deref() {
+        // ABSENT MEANS THE CONFIGURED NODE, so a site that has never heard of
+        // pooling keeps exactly the pool it had: every storage on its node.
+        None => vec![Selector::Node(raw.node.clone())],
+        Some([]) => {
+            return Err(err(
+                "[proxmox].placement is an empty list, so no session could be \
+                 placed anywhere. Remove the key to mean \"this node\", or name \
+                 what you meant."
+                    .into(),
+            ))
+        }
+        Some(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (i, e) in entries.iter().enumerate() {
+                let sel = Selector::from_parts(e.node.as_deref(), e.storage.as_deref())
+                    .map_err(|m| err(format!("[proxmox].placement entry {i}: {m}")))?;
+                out.push(sel);
+            }
+            out
+        }
+    };
 
     if raw.node.trim().is_empty() {
         return Err(err("[proxmox].node is empty".into()));
@@ -155,6 +201,7 @@ pub fn from_table(table: &toml::Value) -> Result<Config, ConfigError> {
 
     Ok(Config {
         api,
+        placement,
         node: raw.node,
         pool: raw.pool,
         ids,
@@ -280,4 +327,103 @@ fn check_permissions(meta: &std::fs::Metadata, path: &std::path::Path) -> Result
 #[cfg(not(unix))]
 fn check_permissions(_: &std::fs::Metadata, _: &std::path::Path) -> Result<(), ConfigError> {
     Ok(())
+}
+
+#[cfg(test)]
+mod placement_config_tests {
+    use super::*;
+
+    fn table(extra: &str) -> toml::Value {
+        let base = format!(
+            r#"
+api = "https://pve.example:8006"
+node = "bass"
+pool = "cal/ephemeral"
+id_range = [9100, 9199]
+token_file = "/tmp/token"
+tls = "insecure"
+{extra}
+"#
+        );
+        toml::from_str(&base).expect("the fixture itself parses")
+    }
+
+    /// A SITE THAT HAS NEVER HEARD OF POOLING KEEPS THE POOL IT HAD. Absent
+    /// placement means the configured node, every storage on it -- which is
+    /// the single-node behavior, expressed as a selector rather than as a
+    /// special case downstream.
+    #[test]
+    fn an_absent_placement_defaults_to_the_configured_node() {
+        let c = from_table(&table("")).expect("loads");
+        assert_eq!(c.placement, vec![Selector::Node("bass".into())]);
+    }
+
+    /// cal's three examples, which are the reason a pair is the unit:
+    /// a whole node, a named storage on a named node, a storage anywhere.
+    #[test]
+    fn the_three_shapes_of_selector_all_parse() {
+        let c = from_table(&table(
+            r#"placement = [
+                 { node = "bass" },
+                 { node = "mass", storage = "single-bay1" },
+                 { storage = "member-vms2" },
+               ]"#,
+        ))
+        .expect("loads");
+        assert_eq!(
+            c.placement,
+            vec![
+                Selector::Node("bass".into()),
+                Selector::Pair(crate::placement::Pair {
+                    node: "mass".into(),
+                    storage: "single-bay1".into()
+                }),
+                Selector::Storage("member-vms2".into()),
+            ]
+        );
+    }
+
+    /// REFUSED AT LOAD, NOT AT THE FIRST SESSION. An entry naming neither
+    /// half selects everything the cluster offers, which nobody means to
+    /// write, and learning it when a session is wanted is the worst moment.
+    #[test]
+    fn an_entry_naming_neither_half_is_refused_when_the_config_loads() {
+        let e = from_table(&table("placement = [ { } ]")).expect_err("refuses");
+        assert!(e.to_string().contains("entry 0"), "names which entry: {e}");
+        assert!(e.to_string().contains("neither"), "{e}");
+    }
+
+    /// An empty list is a different mistake from an absent key: one says
+    /// "nowhere", the other says "here". They must not read alike.
+    #[test]
+    fn an_empty_placement_list_is_told_apart_from_an_absent_one() {
+        let e = from_table(&table("placement = []")).expect_err("refuses");
+        assert!(e.to_string().contains("empty list"), "{e}");
+        assert!(e.to_string().contains("Remove the key"), "{e}");
+        // CONTROL: absent loads, so the refusal above is about the empty list.
+        assert!(from_table(&table("")).is_ok());
+    }
+
+    /// NO NODE OR STORAGE NAME IS IN THIS TOOL. A site names its own, so a
+    /// configuration that mentions neither bass nor mass must work.
+    #[test]
+    fn a_site_may_name_nodes_this_tool_has_never_heard_of() {
+        let c = from_table(&table(
+            r#"placement = [ { node = "chamrox", storage = "nvme0" } ]"#,
+        ))
+        .expect("loads");
+        assert_eq!(
+            c.placement,
+            vec![Selector::Pair(crate::placement::Pair {
+                node: "chamrox".into(),
+                storage: "nvme0".into()
+            })]
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_inside_a_placement_entry_is_refused() {
+        let e = from_table(&table(r#"placement = [ { nodes = "bass" } ]"#)).expect_err("refuses");
+        assert!(e.to_string().contains("placement"), "{e}");
+    }
 }
