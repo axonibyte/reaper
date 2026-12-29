@@ -459,22 +459,26 @@ impl Provider for Proxmox {
             }
         };
 
-        // Expiry first, before anything else and before the machine is ever
-        // started. Between the clone finishing and this succeeding the machine
-        // is untagged, which is the one state nothing will ever clean up -- so
-        // if this fails, destroy what we just made rather than leaving it.
-        // (A *crash* in the same window leaves the untagged machine the sweeper
+        // THE GUARDS GO ON BEFORE ANYTHING THAT CAN FAIL ON STORAGE, AND THEY
+        // ARE TWO GUARDS AGAINST TWO VERBS.
+        //
+        // `protection` answers DESTROY; the expiry tag answers STOP. They are
+        // not two spellings of one safety. Machine 9005 proved it: protection
+        // held off a destroy while the sweeper stopped it 25 seconds past its
+        // tag. A reader meeting them set together is invited to conflate them,
+        // so they are named apart here.
+        //
+        // Between the clone finishing and this succeeding the machine is
+        // untagged, which is the one state nothing will ever clean up -- so if
+        // this fails, destroy what we just made rather than leaving it. (A
+        // *crash* in the same window leaves the untagged machine the sweeper
         // logs for a human. The two look identical afterwards and are not the
         // same thing.)
-        // protection=0, explicitly and always.
         //
         // A clone inherits the template's protection flag, and templates are
         // rightly protected -- that is what stops a stray destroy taking the
         // thing every session is made from. But a protected session cannot be
-        // destroyed by anything: not `down`, not the sweeper. Ephemeral
-        // machines that cannot be removed defeat the entire design, so this is
-        // cleared in the same call that sets the expiry, before the machine is
-        // ever started.
+        // destroyed by anything: not `down`, not the sweeper.
         let mut settings = vec![
             ("tags", tags::encode(req.expires_at)),
             ("protection", "0".to_string()),
@@ -484,18 +488,6 @@ impl Provider for Proxmox {
         }
         if let Some(ram) = req.ram_gb {
             settings.push(("memory", (u64::from(ram) * 1024).to_string()));
-        }
-        // The blank disk rides along in the same call as the expiry, so it
-        // costs nothing extra and does not widen the window in which the
-        // machine exists without a tag.
-        if let Some(gb) = req.data_disk_gb {
-            let storage = self.config.data_storage.as_ref().ok_or_else(|| {
-                ProviderError::Config(format!(
-                    "a {gb} GiB session disk was requested but [proxmox].data_storage \
-                     is not set, so there is nowhere to put it"
-                ))
-            })?;
-            settings.push((self.config.data_bus.as_str(), format!("{storage}:{gb}")));
         }
 
         if let Err(tag_failure) = self.client.put_form(
@@ -520,6 +512,61 @@ impl Provider for Proxmox {
                     ),
                 },
             });
+        }
+
+        // THE DISK COMES AFTER, IN A CALL OF ITS OWN, AND THAT IS THE WHOLE
+        // FIX FOR 9012.
+        //
+        // It used to ride along with the guards above, on the reasoning that
+        // one call "does not widen the window in which the machine exists
+        // without a tag". That reasoning was backwards. Sharing a call does
+        // not shorten the untagged window; it makes the window's END depend on
+        // the disk succeeding. Proxmox applies a config PUT atomically, so
+        // when `lvcreate` ran out of extents on machine 9012 the tag and the
+        // cleared protection went down with it -- leaving a machine that was
+        // untagged (so the sweeper never reported it) AND still protected (so
+        // the cleanup destroy was refused). Nothing could ever collect it and
+        // it had to be removed by hand.
+        //
+        // Split, the guards land first and cannot fail for want of space. A
+        // disk failure now leaves a machine that is tagged and unprotected:
+        // the destroy below works, and if even that fails the sweeper collects
+        // it at its expiry. The untagged window is strictly shorter than
+        // before, not longer, because it now ends on a call that touches no
+        // storage.
+        if let Some(gb) = req.data_disk_gb {
+            let storage = self.config.data_storage.as_ref().ok_or_else(|| {
+                ProviderError::Config(format!(
+                    "a {gb} GiB session disk was requested but [proxmox].data_storage \
+                     is not set, so there is nowhere to put it"
+                ))
+            })?;
+            if let Err(disk_failure) = self.client.put_form(
+                &format!("/nodes/{}/qemu/{id}/config", self.node()),
+                &[(self.config.data_bus.as_str(), format!("{storage}:{gb}"))],
+            ) {
+                let cleanup = self.destroy(&machine);
+                return Err(match cleanup {
+                    Ok(()) => ProviderError::Api {
+                        status: 0,
+                        message: format!(
+                            "machine {id} was created but its {gb} GiB session disk could \
+                             not be attached on {storage} ({disk_failure}); it has been \
+                             destroyed"
+                        ),
+                    },
+                    Err(also) => ProviderError::Api {
+                        status: 0,
+                        message: format!(
+                            "machine {id} was created, its {gb} GiB session disk could not \
+                             be attached on {storage} ({disk_failure}), and it could not be \
+                             destroyed either ({also}). It carries its expiry, so the \
+                             sweeper will collect it when that passes -- but it is taking \
+                             up room until then"
+                        ),
+                    },
+                });
+            }
         }
 
         Ok(machine)
