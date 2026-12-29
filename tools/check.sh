@@ -6,24 +6,15 @@
 # check rather than stopping at the first failure, because knowing that three
 # things broke is worth more than knowing that one did.
 #
-# Exit 0 if everything passed, 1 otherwise.
+# Exit 0 if everything ran and passed, 1 otherwise -- and a check that COULD
+# NOT RUN is reported as itself rather than as a failure. tools/verdict.sh
+# carries that contract and the reasoning behind it.
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "${root}"
 
-failed=''
-
-run() { # run <label> <command...>
-    label=$1
-    shift
-    printf '\n=== %s ===\n' "${label}"
-    if "$@"; then
-        :
-    else
-        failed="${failed} ${label}"
-    fi
-}
+. "${root}/tools/verdict.sh"
 
 # Warnings are errors here, every target -- tests and benches included. A
 # warning the compiler prints and nobody reads is a decision this project
@@ -52,7 +43,7 @@ rust_format() {
     cargo fmt --version >/dev/null 2>&1 || {
         echo "no rustfmt for this toolchain. Install it rather than skipping the" >&2
         echo "check: rustup component add rustfmt." >&2
-        return 1
+        return 2
     }
     cargo fmt --all --check
 }
@@ -66,7 +57,7 @@ rust_clippy() {
     cargo clippy --version >/dev/null 2>&1 || {
         echo "no clippy for this toolchain. Install it rather than skipping the" >&2
         echo "check: rustup component add clippy." >&2
-        return 1
+        return 2
     }
     CARGO_TARGET_DIR=target/clippy cargo clippy --workspace --all-targets --locked --quiet -- -D warnings
 }
@@ -77,6 +68,7 @@ run "rust clippy"      rust_clippy
 run "shell lint"       ./tools/lint-shell.sh
 run "seam guards"      ./tools/guards.sh
 run "invariants"       ./tools/invariants.sh
+run "gate verdict"     ./tools/test/run.sh
 run "manifest schema"  ./manifest/test/run.sh
 run "runner decisions" ./runner/test/run.sh
 
@@ -87,9 +79,4 @@ for t in cull/*/test/run.sh; do
     run "sweeper: ${t}" "${t}"
 done
 
-printf '\n'
-if [ -n "${failed}" ]; then
-    echo "FAILED:${failed}"
-    exit 1
-fi
-echo "all checks passed"
+verdict
