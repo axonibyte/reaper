@@ -1226,7 +1226,7 @@ fn kind_of(v: &Value) -> &'static str {
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-fn gib(bytes: u64) -> String {
+pub(crate) fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / GIB as f64)
 }
 
