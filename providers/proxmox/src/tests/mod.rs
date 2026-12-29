@@ -2453,3 +2453,13 @@ fn a_machine_the_listing_omits_is_addressed_on_the_configured_node() {
         );
     }
 }
+
+// A task is polled on the node its UPID names. This is the handle PVE issued
+// on 2026-12-29 for a clone placed on mass, which reaper then polled on bass.
+#[test]
+fn a_upid_names_the_node_its_task_runs_on() {
+    let upid = "UPID:mass:00050D54:00965087:6B342787:qmclone:9011:cal@pve!harness:";
+    assert_eq!(crate::http::upid_node(upid), Some("mass"));
+    assert_eq!(crate::http::upid_node("UPID::0000:task:"), None);
+    assert_eq!(crate::http::upid_node("not a upid"), None);
+}
