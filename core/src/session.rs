@@ -189,6 +189,38 @@ pub struct Session {
     /// reaper", which is a worse failure than the one it would be guarding.
     #[serde(default)]
     pub provider: Option<String>,
+
+    /// Which node of that provider's cluster the machine was placed on.
+    ///
+    /// `None` is a record written before reaper could place on more than one,
+    /// when configuration named exactly one node. A reader treats it as the
+    /// CONFIGURED node and rewrites the record on its next touch, so the
+    /// absence is self-healing and there is no migration step to run: the
+    /// read is the migration.
+    ///
+    /// OPAQUE TO THIS CRATE. It is the provider's own name for where inside
+    /// its cluster the machine lives, stored and handed back untouched; core
+    /// never parses it, compares it to anything, or assumes a shape. A second
+    /// provider that calls the same idea a zone, a region or a host keeps its
+    /// own word here.
+    ///
+    /// It must not be treated as "anywhere", for `provider`'s reason one
+    /// level down. Where a provider addresses a machine BY its location, a
+    /// record that cannot say which one makes "no machine there by this name"
+    /// indistinguishable from "this machine is in the other place" -- and the
+    /// first reading destroys a session that was fine, or forgets one that is
+    /// still running and still costing room.
+    ///
+    /// A record naming a location the provider no longer offers REFUSES,
+    /// naming it. Silently falling back to the configured one would send a
+    /// destroy to whatever now holds that identifier somewhere else.
+    ///
+    /// Additive on purpose, with no bump to `VERSION`, for exactly the reason
+    /// `provider` and `job` above are: a bump makes every store already on
+    /// disk read as written by a different reaper, which is a worse failure
+    /// than the one it guards.
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 impl Session {

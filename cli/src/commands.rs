@@ -344,6 +344,10 @@ pub fn up(
             job: job.name.clone(),
             template,
             machine: machine.clone(),
+            // Asked of the provider rather than assumed from configuration:
+            // the chooser may have put this anywhere in the pool, and a
+            // record that cannot say where cannot find it again.
+            node: provider.placed_on(&machine),
             address: None,
             created_at,
             ready_at: None,
