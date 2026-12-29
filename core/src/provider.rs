@@ -181,6 +181,23 @@ pub trait Provider {
         None
     }
 
+    /// Refuse if a RECORDED placement is one this provider no longer offers.
+    ///
+    /// A session's record says where its machine was put. Configuration can
+    /// move under it -- a place removed from the pool, a node taken out of
+    /// the cluster -- and then every per-machine call is addressed somewhere
+    /// that is no longer ours to address. The dangerous reply is not an
+    /// error: it is "no machine there by that name", which reads exactly
+    /// like a machine somebody already removed. Acting on that forgets a
+    /// session that is still running, or sends a destroy to whatever now
+    /// holds that identifier somewhere else.
+    ///
+    /// So this refuses, naming the place, and the operator decides. Default
+    /// `Ok` for a provider where the idea does not apply.
+    fn accepts_placement(&self, _placed_on: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Move the expiry. Implementations must preserve any other metadata the
     /// machine carries: this is a shared cluster and reaper is not the only
     /// thing that writes tags.

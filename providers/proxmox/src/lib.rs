@@ -233,7 +233,12 @@ impl Proxmox {
     /// rank what survives by node load and take the least loaded. Disk is a
     /// hard stop and load is a preference, and neither stands in for the
     /// other.
-    fn choose(&self, template: u32, data_disk_gb: Option<u32>) -> Result<(placement::Pair, u32)> {
+    fn choose(&self, template: u32, req: &CreateRequest) -> Result<(placement::Pair, u32)> {
+        let data_disk_gb = req.data_disk_gb;
+        // THE GUEST LISTING IS READ ONCE, UP FRONT, because two questions
+        // need it: which identifier the template has on each node, and how
+        // much memory a clone of it will want.
+        let vms = self.client.get("/cluster/resources?type=vm")?;
         let storages = self.client.get("/cluster/resources?type=storage")?;
         let found = discovery::pairs_from(&storages)
             .map_err(|message| ProviderError::Api { status: 0, message })?;
@@ -322,7 +327,8 @@ impl Proxmox {
             }
             Ok(nodes) => {
                 let load = Self::node_load(&nodes);
-                match placement::rank(&survivors, &load, self.session_memory_bytes()) {
+                match placement::rank(&survivors, &load, Self::session_memory(req, &vms, template))
+                {
                     Err(why) => return Err(ProviderError::Refused(why)),
                     Ok(placement::Ranked::Measured(order)) => order[0].clone(),
                     Ok(placement::Ranked::OnlyUnmeasured(order)) => order[0].clone(),
@@ -332,7 +338,6 @@ impl Proxmox {
 
         // The template on THAT node, by name. A bare identifier means
         // something on exactly one node.
-        let vms = self.client.get("/cluster/resources?type=vm")?;
         let map = templates::Templates::from_listing(&vms)
             .map_err(|message| ProviderError::Api { status: 0, message })?;
         let on_node = map
@@ -398,15 +403,30 @@ impl Proxmox {
         Ok(total)
     }
 
-    /// Memory a session is assumed to want when ranking nodes.
+    /// How much memory this session will want, in bytes.
     ///
-    /// Zero, deliberately and for now: the request's RAM is not in reach of
-    /// this call, so a figure here would be invented. Zero makes the memory
-    /// GATE admit every node and leaves the BOTTLENECK rank doing the work,
-    /// which is the honest behavior until the request's own figure is
-    /// threaded through.
-    fn session_memory_bytes(&self) -> u64 {
-        0
+    /// THIS IS WHAT MAKES CAL'S AMENDMENT RUN. The rank gates on memory a
+    /// node cannot hold at all, and a gate handed zero admits everything --
+    /// so the figure has to be the real one or the rule is implemented and
+    /// switched off. It was switched off until this existed.
+    ///
+    /// The request's own figure where it states one. Where it does not, the
+    /// clone inherits the TEMPLATE's memory, so that is the honest number
+    /// and it is already in the listing this call was given. Only when
+    /// neither is knowable is it zero, which admits every node -- a
+    /// deliberate last resort, since refusing every node over a figure
+    /// nobody stated would be worse.
+    fn session_memory(req: &CreateRequest, vms: &Value, template: u32) -> u64 {
+        if let Some(gb) = req.ram_gb {
+            return u64::from(gb) * GIB;
+        }
+        vms.as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .find(|r| r.get("vmid").and_then(Value::as_u64) == Some(u64::from(template)))
+            .and_then(|r| r.get("maxmem").and_then(Value::as_u64))
+            .unwrap_or(0)
     }
 
     fn free_id_avoiding(&self, avoid: &[u32]) -> Result<u32> {
@@ -514,6 +534,56 @@ impl Provider for Proxmox {
         "proxmox"
     }
 
+    fn placed_on(&self, machine: &MachineRef) -> Option<String> {
+        let id = self.config.ids.check(machine).ok()?;
+        Some(self.node_of(id))
+    }
+
+    /// The pool's membership, read from the cluster, is what decides.
+    ///
+    /// NOT A STRING COMPARISON AGAINST CONFIGURATION. A node named in the
+    /// selectors but gone from the cluster is exactly the case that matters,
+    /// and only the listing can say so.
+    fn accepts_placement(&self, placed_on: &str) -> Result<()> {
+        let storages = self.client.get("/cluster/resources?type=storage")?;
+        let found = discovery::pairs_from(&storages)
+            .map_err(|message| ProviderError::Api { status: 0, message })?;
+        // EACH SELECTOR ON ITS OWN, not the pool as a whole.
+        //
+        // `resolve` refuses the entire set when ANY selector names something
+        // the cluster does not offer -- correct for building a pool, where a
+        // typo must not quietly shrink it. But this question is narrower: is
+        // the place this record names still one of ours? Resolving the whole
+        // set would answer "no" for a healthy node because an UNRELATED
+        // selector had gone bad, and send someone to the wrong fault while a
+        // live session waited.
+        let offered: Vec<placement::Pair> = self
+            .config
+            .placement
+            .iter()
+            .filter_map(|sel| placement::resolve(std::slice::from_ref(sel), &found.pairs).ok())
+            .flatten()
+            .collect();
+        if offered.iter().any(|p| p.node == placed_on) {
+            return Ok(());
+        }
+        let pool = offered;
+        Err(ProviderError::Refused(format!(
+            "this session was placed on {placed_on:?}, which the placement pool no \
+             longer offers -- it now offers {}. Acting on it would address a machine \
+             somewhere this reaper no longer manages, and \"no machine there\" is \
+             indistinguishable from one somebody already removed. Put {placed_on:?} \
+             back in [proxmox].placement, or take the session down from a reaper that \
+             still has it",
+            pool.iter()
+                .map(|p| p.node.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
+    }
+
     fn create(&self, req: &CreateRequest) -> Result<MachineRef> {
         // The template is an identifier too, and cloning *from* outside the
         // permitted range is just as wrong as cloning into it.
@@ -546,7 +616,7 @@ impl Provider for Proxmox {
         // the template and the requested disk, not on which identifier is
         // chosen, so it is asked once however many identifiers the loop below
         // walks past.
-        let (place, template) = self.choose(template, req.data_disk_gb)?;
+        let (place, template) = self.choose(template, req)?;
 
         // An identifier the cluster listing shows as free can still have a
         // configuration file sitting on a node, and then the clone is refused
