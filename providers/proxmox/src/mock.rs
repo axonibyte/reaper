@@ -112,6 +112,14 @@ pub struct State {
     /// until `/cluster/resources?type=storage` had to say which node a
     /// storage sits on.
     pub node: String,
+    /// Each node's load, as `/cluster/resources?type=node` reports it:
+    /// `(node, cpu fraction, mem used, mem total)`.
+    ///
+    /// Served because without it the rank sees nothing, falls to its
+    /// unmeasured branch, and the memory GATE never excludes anyone -- so a
+    /// provider that passed zero for the session's memory passed every arm.
+    /// It did, measured.
+    pub node_load: Vec<(String, f64, u64, u64)>,
     /// The storages this stand-in cluster offers, as that listing reports
     /// them: `(node, name, content)`. The content matters, because a storage
     /// that cannot hold an image is not a placement candidate; the node
@@ -460,6 +468,15 @@ task_timeout = "5s"
     /// mutants survived a suite of placement arms written on a one-node
     /// cluster.
     pub fn add_node(&self, node: &str, storage: &str, bytes: u64) {
+        self.add_node_with_memory(node, storage, bytes, 64u64 << 30);
+    }
+
+    /// The same, saying how much memory that node has.
+    ///
+    /// Needed because the memory GATE is the half of the rank that decides
+    /// whether a node can take a session at all, and a stand-in whose nodes
+    /// all have the same memory cannot exercise it.
+    pub fn add_node_with_memory(&self, node: &str, storage: &str, bytes: u64, maxmem: u64) {
         self.with_state(|s| {
             s.storages.push((
                 node.to_string(),
@@ -467,6 +484,7 @@ task_timeout = "5s"
                 "images,rootdir".to_string(),
             ));
             s.storage_avail_named.insert(storage.to_string(), bytes);
+            s.node_load.push((node.to_string(), 0.05, 1 << 30, maxmem));
         });
     }
 
@@ -606,6 +624,21 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
         // THE TYPE DECIDES WHAT IS LISTED, as it does on a real cluster.
         // Ignoring it meant a request for storages was answered with guests,
         // which no caller can tell from a cluster that offers no storage.
+        ("GET", ["cluster", "resources"]) if query.contains("type=node") => {
+            let rows: Vec<Value> = s
+                .node_load
+                .iter()
+                .map(|(node, cpu, mem, maxmem)| {
+                    json!({
+                        "type": "node", "id": format!("node/{node}"), "node": node,
+                        "status": "online", "cpu": cpu, "maxcpu": 8,
+                        "mem": mem, "maxmem": maxmem,
+                    })
+                })
+                .collect();
+            (200, json!({ "data": rows }))
+        }
+
         ("GET", ["cluster", "resources"]) if query.contains("type=storage") => {
             let rows: Vec<Value> = s
                 .storages

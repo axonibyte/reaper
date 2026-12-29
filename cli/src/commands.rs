@@ -1099,6 +1099,11 @@ pub fn renew(
             None => s.ttl,
         };
         let expires_at = SystemTime::now() + ttl;
+        // Same reason as `down`: moving an expiry somewhere this reaper no
+        // longer manages either fails or, worse, moves somebody else's.
+        if let Some(placed_on) = s.node.as_deref() {
+            provider.accepts_placement(placed_on)?;
+        }
         match provider.set_expiry(&s.machine, expires_at) {
             Ok(()) => {
                 store.update(&s.name, |st| {
@@ -1188,6 +1193,15 @@ pub fn down(session: Option<String>, all: bool, manifest_path: Option<PathBuf>) 
         // Before the heartbeat stops: a collection of a large artifact takes
         // time, and the expiry should keep moving while it does.
         collect_last_results(&cfg, &s, manifest_path.as_deref());
+
+        // THE RECORD'S PLACE MUST STILL BE OURS. A destroy addressed where
+        // this reaper no longer manages gets "no machine there by that name"
+        // -- indistinguishable from one somebody already removed -- and
+        // acting on that reading removes the session from the store while
+        // the machine keeps running somewhere else.
+        if let Some(placed_on) = s.node.as_deref() {
+            provider.accepts_placement(placed_on)?;
+        }
 
         match provider.destroy(&s.machine) {
             Ok(()) => {
