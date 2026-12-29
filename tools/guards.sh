@@ -239,7 +239,7 @@ case "${1:-all}" in
     provider) guard_provider ;;
     forge)    guard_forge ;;
     all)      guard_tenant; guard_guest; guard_provider; guard_forge ;;
-    *)        echo "usage: $0 [tenant|guest|provider|forge]" >&2; exit 2 ;;
+    *)        echo "usage: $0 [tenant|guest|provider|forge]" >&2; exit 64 ;;
 esac
 
 [ "${failures}" -eq 0 ]
