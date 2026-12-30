@@ -57,6 +57,11 @@ pub struct Vm {
 pub struct Task {
     pub status: String,
     pub exitstatus: String,
+    /// The node the task runs on. A real node knows only its own tasks and
+    /// answers any other node's UPID with 400 "no such task" -- measured
+    /// 2026-12-29, when a clone placed on mass was polled on bass. A stand-in
+    /// that answered every node made that bug invisible.
+    pub node: String,
 }
 
 /// One name for the stand-in storage, so the configuration handed out and the
@@ -748,7 +753,7 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                 diskless: source.diskless,
             };
             s.vms.insert(newid, vm);
-            let t = new_task(s);
+            let t = new_task(s, addressed_node);
             (200, json!({ "data": t }))
         }
 
@@ -877,7 +882,7 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             ),
         },
 
-        ("POST", ["nodes", _node, "qemu", id, "status", action]) => {
+        ("POST", ["nodes", node, "qemu", id, "status", action]) => {
             let Some(key) = id.parse::<u32>().ok() else {
                 return (404, json!({"errors": "no such machine"}));
             };
@@ -894,11 +899,11 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                 );
             };
             vm.running = running;
-            let t = new_task(s);
+            let t = new_task(s, node);
             (200, json!({ "data": t }))
         }
 
-        ("DELETE", ["nodes", _node, "qemu", id]) => {
+        ("DELETE", ["nodes", node, "qemu", id]) => {
             let Some(key) = id.parse::<u32>().ok() else {
                 return (404, json!({"errors": "no such machine"}));
             };
@@ -918,7 +923,7 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                     json!({"message": format!("Permission check failed (/vms/{key}, VM.Allocate)")}),
                 );
             }
-            let t = new_task(s);
+            let t = new_task(s, node);
             (200, json!({ "data": t }))
         }
 
@@ -957,12 +962,17 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             (200, json!({ "data": { "result": result } }))
         }
 
-        ("GET", ["nodes", _node, "tasks", upid, "status"]) => match s.tasks.get(*upid) {
-            Some(t) => (
+        ("GET", ["nodes", node, "tasks", upid, "status"]) => match s.tasks.get(*upid) {
+            Some(t) if t.node == *node => (
                 200,
                 json!({"data": {"status": t.status, "exitstatus": t.exitstatus, "upid": upid}}),
             ),
-            None => (404, json!({"errors": "no such task"})),
+            // What PVE answered on 2026-12-29 for a task of another node.
+            _ => (
+                400,
+                json!({"data": null, "message": "Parameter verification failed.\n",
+                       "errors": {"upid": "no such task"}}),
+            ),
         },
 
         _ => (
@@ -976,24 +986,27 @@ fn lookup(s: &State, id: &str) -> Option<Vm> {
     id.parse::<u32>().ok().and_then(|i| s.vms.get(&i).cloned())
 }
 
-fn new_task(s: &mut State) -> String {
-    let upid = format!("UPID:node:0000:0000:0000:task:{}:cal@pve:", s.task_seq);
+fn new_task(s: &mut State, node: &str) -> String {
+    let upid = format!("UPID:{node}:0000:0000:0000:task:{}:cal@pve:", s.task_seq);
     s.task_seq += 1;
 
     let task = if s.tasks_never_finish {
         Task {
             status: "running".into(),
             exitstatus: String::new(),
+            node: node.to_string(),
         }
     } else if let Some(reason) = s.next_task_fails.take() {
         Task {
             status: "stopped".into(),
             exitstatus: reason,
+            node: node.to_string(),
         }
     } else {
         Task {
             status: "stopped".into(),
             exitstatus: "OK".into(),
+            node: node.to_string(),
         }
     };
 

@@ -195,6 +195,15 @@ pub(crate) fn pem_blocks(text: &str) -> Vec<String> {
     blocks
 }
 
+/// The node a task runs on: a UPID reads `UPID:<node>:...`.
+pub fn upid_node(upid: &str) -> Option<&str> {
+    let mut parts = upid.split(':');
+    match (parts.next(), parts.next()) {
+        (Some("UPID"), Some(node)) if !node.is_empty() => Some(node),
+        _ => None,
+    }
+}
+
 /// Wait for an asynchronous operation to finish.
 ///
 /// Proxmox answers most mutations with a task handle rather than a result, so

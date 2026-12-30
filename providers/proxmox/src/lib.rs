@@ -113,9 +113,16 @@ impl Proxmox {
             status: 200,
             message: "expected a task handle, got something else".into(),
         })?;
+        // Poll the node the task runs on, which the UPID names, never the
+        // configured one: since placement a clone runs on whichever node was
+        // chosen, and a node answers another node's UPID with "no such task".
+        let node = http::upid_node(upid).ok_or_else(|| ProviderError::Api {
+            status: 200,
+            message: format!("task handle {upid:?} does not name a node"),
+        })?;
         http::wait_for_task(
             &self.client,
-            self.node(),
+            node,
             upid,
             self.config.task_timeout,
             self.poll_interval,
