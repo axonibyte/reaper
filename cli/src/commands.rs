@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use reaper_core::config::Config;
-use reaper_core::provider::{CreateRequest, MachineRef, MachineSummary, Provider};
+use reaper_core::provider::{CreateRequest, MachineRef, MachineSummary, Provider, ProviderError};
 use reaper_core::session::{Session, Store};
 use reaper_core::sync;
 use reaper_core::transport::{Ssh, Transport};
@@ -322,7 +322,7 @@ pub fn up(
         // request would collect machines that were never used. The heartbeat
         // switches to the real TTL once the machine answers.
         let created_at = SystemTime::now();
-        let machine = provider.create(&CreateRequest {
+        let request = CreateRequest {
             name: name.clone(),
             template: template.clone(),
             cores: g.resources.cores,
@@ -332,7 +332,62 @@ pub fn up(
             // is the tenant's knowledge, not the sysadmin's.
             data_disk_gb: Some(g.resources.disk_gb.unwrap_or(cfg.session.default_disk_gb)),
             expires_at: created_at + cfg.session.ready_grace,
-        })?;
+        };
+        let machine = match provider.create(&request) {
+            Ok(machine) => machine,
+            // A CREATE WHOSE OUTCOME IS UNKNOWN STILL GETS A RECORD, when the
+            // provider can say which machine it was about.
+            //
+            // The failure is not that the machine was lost -- it is that the
+            // identifier was. A clone whose task could not be read may have
+            // finished: the machine carries this session's name and no expiry
+            // tag, so the sweeper will never collect it, and `up` returning
+            // the error without writing anything meant `down` had nothing to
+            // aim at either. The operator's only remaining instrument was the
+            // identifier in the error text and the hypervisor's own console.
+            //
+            // The record says what is known: a machine that may exist, no
+            // address, expiring on the readiness grace. `down` tolerates a
+            // machine that turns out not to be there (destroy is idempotent)
+            // and checks the name before destroying one that is, so writing
+            // it is safe in both worlds -- and in one of them it is the only
+            // way back.
+            Err(ProviderError::OutcomeUnknown {
+                detail,
+                machine: Some(machine),
+            }) => {
+                let orphan = Session {
+                    name: name.clone(),
+                    project: manifest.project.clone(),
+                    guest: g.name.clone(),
+                    job: job.name.clone(),
+                    template: template.clone(),
+                    machine: machine.clone(),
+                    // Unknown, like the outcome: the create never returned, so
+                    // nothing asked the provider where it put this. `down`
+                    // skips the placement check when a record cannot say.
+                    node: None,
+                    address: None,
+                    created_at,
+                    ready_at: None,
+                    expires_at: created_at + cfg.session.ready_grace,
+                    ttl,
+                    synced_at: None,
+                    provider: Some(provider.name().to_string()),
+                };
+                let kept = store.put(orphan).is_ok();
+                return Err(format!(
+                    "{name}: {detail}{}",
+                    if kept {
+                        format!(" -- recorded as session {name:?} so `reaper down {name}` can finish the job")
+                    } else {
+                        String::new()
+                    }
+                )
+                .into());
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         // Recorded before anything slow happens. An interrupted `up` must still
         // leave a session `down` can find; the alternative is a machine running

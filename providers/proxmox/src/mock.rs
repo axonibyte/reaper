@@ -133,6 +133,16 @@ pub struct State {
     /// Answer the next N task-status polls with a 502. How a test says "the
     /// API blinked mid-wait" without breaking the operation itself.
     pub flake_next: u32,
+    /// Answer the next N task-status polls the way a node answers for a task
+    /// it does not have: 400, "Parameter verification failed", "no such task".
+    ///
+    /// The measured answer from 2026-12-29, and a different claim from
+    /// `flake_next`'s 502. A 502 reads as "ask again"; a 400 reads as "your
+    /// request was wrong", and that is what made reaper treat an unreadable
+    /// poll as a task that had failed -- and destroy the machine. A node
+    /// answers this for any UPID it did not run, and for one that has aged out
+    /// of its task list, so it outlives the wrong-node bug that found it.
+    pub task_status_denied: u32,
     /// Identifiers that exist but are left out of the cluster listing.
     ///
     /// The state a live node was found in: a configuration file sitting on
@@ -205,6 +215,7 @@ impl MockPve {
                 ),
             ],
             flake_next: 0,
+            task_status_denied: 0,
             task_seq: 1,
             ..State::default()
         }));
@@ -373,9 +384,15 @@ task_timeout = "5s"
             .insert(name.to_string(), bytes);
     }
 
-    /// Answer the next N requests with a 502, whoever asks.
+    /// Answer the next N task-status polls with a 502.
     pub fn flake_next(&self, n: u32) {
         self.state.lock().expect("mock state").flake_next = n;
+    }
+
+    /// Answer the next N task-status polls with the measured 400 "no such
+    /// task" -- a node denying a task it does not have.
+    pub fn deny_task_status(&self, n: u32) {
+        self.state.lock().expect("mock state").task_status_denied = n;
     }
 
     /// Make this machine real but invisible to the cluster listing.
@@ -582,6 +599,13 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()
         if s.flake_next > 0 && path.contains("/tasks/") {
             s.flake_next -= 1;
             (502u16, json!({"errors": "bad gateway (mock flake)"}))
+        } else if s.task_status_denied > 0 && path.contains("/tasks/") {
+            s.task_status_denied -= 1;
+            (
+                400u16,
+                json!({"data": null, "message": "Parameter verification failed.\n",
+                       "errors": {"upid": "no such task"}}),
+            )
         } else if !authorized {
             (401u16, json!({"errors": "no ticket"}))
         } else if s.unauthorized {

@@ -89,13 +89,39 @@ pub enum ProviderError {
     /// The credential was rejected, or does not carry the needed right.
     Unauthorized(String),
     NotFound(String),
-    /// An operation was still running when we stopped waiting.
+    /// THE OUTCOME IS UNKNOWN AND THE MACHINE MAY EXIST.
     ///
-    /// Distinct from every other failure on purpose. A timeout means the state
-    /// of the machine is *unknown*, so the caller must not respond by
-    /// destroying things; the expiry tag and the sweeper exist for exactly
-    /// this case.
-    Timeout(String),
+    /// Distinct from every other failure on purpose: the caller must not
+    /// respond by destroying things, because it does not know whether there
+    /// is anything there. The expiry tag and the sweeper exist for this case.
+    ///
+    /// NAMED FOR ITS CONTRACT, NOT FOR A CAUSE. It was `Timeout`, and two
+    /// different things reach it: an operation still running when we stopped
+    /// waiting, and a task whose status could not be READ -- a poll answered
+    /// 400 by a node that never ran it. Both leave the same question, "may
+    /// the machine exist", which is the only thing a caller acts on, so they
+    /// merge on consequence rather than reserving on cause.
+    ///
+    /// Under the old name a reader met "timeout" before the payload and
+    /// re-derived the conflation this merge removes: a 400 is not a timeout,
+    /// so an error saying so invites the next person to handle it as a
+    /// failure and destroy. A name is read before a payload. The cause --
+    /// timeout or unreadable poll, the task handle, the node -- rides in the
+    /// message.
+    OutcomeUnknown {
+        detail: String,
+        /// The machine the unknown outcome is about, where one is implicated.
+        ///
+        /// A clone whose task could not be read may have finished, in which
+        /// case a machine with this identifier exists. It carries no expiry
+        /// tag yet, so the sweeper will never collect it, and the caller
+        /// writes no session record for a create that failed -- between them
+        /// that is a machine nothing can reach. The identifier is the one
+        /// thing that makes it reachable, so it travels structurally and not
+        /// only as prose inside `detail`. `None` where no single machine is
+        /// implicated, as with a status poll that has no subject.
+        machine: Option<MachineRef>,
+    },
     /// The request never got an answer.
     Transport(String),
     /// The provider answered, and the answer was a refusal or a surprise.
@@ -107,13 +133,25 @@ pub enum ProviderError {
     Config(String),
 }
 
+impl ProviderError {
+    /// An unknown outcome that implicates no particular machine.
+    pub fn unknown(detail: impl Into<String>) -> Self {
+        ProviderError::OutcomeUnknown {
+            detail: detail.into(),
+            machine: None,
+        }
+    }
+}
+
 impl fmt::Display for ProviderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProviderError::Refused(m) => write!(f, "refused: {m}"),
             ProviderError::Unauthorized(m) => write!(f, "not authorized: {m}"),
             ProviderError::NotFound(m) => write!(f, "not found: {m}"),
-            ProviderError::Timeout(m) => write!(f, "timed out: {m}"),
+            ProviderError::OutcomeUnknown { detail, .. } => {
+                write!(f, "outcome unknown: {detail}")
+            }
             ProviderError::Transport(m) => write!(f, "transport failure: {m}"),
             ProviderError::Api { status, message } => write!(f, "api error {status}: {message}"),
             ProviderError::Config(m) => write!(f, "provider configuration: {m}"),

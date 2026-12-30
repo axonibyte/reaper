@@ -140,7 +140,7 @@ impl Client {
         path: &str,
     ) -> Result<Value> {
         let mut resp = resp.map_err(|e| match e {
-            ureq::Error::Timeout(_) => ProviderError::Timeout(format!("{path}: {e}")),
+            ureq::Error::Timeout(_) => ProviderError::unknown(format!("{path}: {e}")),
             other => ProviderError::Transport(format!("{path}: {other}")),
         })?;
 
@@ -235,7 +235,17 @@ pub fn wait_for_task(
             Err(e) => {
                 consecutive_failures += 1;
                 if consecutive_failures >= 3 || std::time::Instant::now() >= deadline {
-                    return Err(e);
+                    // A POLL WE COULD NOT READ IS NOT A TASK THAT FAILED.
+                    // Returning the raw client error gave every caller ONE
+                    // `Api` for two states, and clone_failure acted on it:
+                    // it destroyed the machine and reported "nothing was
+                    // left behind", when a 400 from a node that never ran
+                    // the task says nothing about whether the clone finished.
+                    return Err(ProviderError::unknown(format!(
+                        "the status of task {task} could not be read from node {node} \
+                         after {consecutive_failures} attempts ({e}). Whether it \
+                         finished is UNKNOWN and anything it made may exist on {node}"
+                    )));
                 }
                 std::thread::sleep(poll);
                 continue;
@@ -262,7 +272,7 @@ pub fn wait_for_task(
             // is unknown -- the operation may well still be running -- and
             // destroying things on a guess is how you delete somebody else's
             // machine. The expiry tag and the sweeper cover this case.
-            return Err(ProviderError::Timeout(format!(
+            return Err(ProviderError::unknown(format!(
                 "task {task} was still {status:?} after {}s; leaving it alone, since \
                  its outcome is unknown. The expiry tag means nothing is leaked",
                 timeout.as_secs()
