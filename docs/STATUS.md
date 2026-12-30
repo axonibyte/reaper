@@ -64,16 +64,27 @@ floor.
 
 Measured 2026-12-30 on this workstation.
 
-| | |
-|---|---|
-| `/usr/local/bin/reaper` | reports **0.4.1**, installed **2026-11-03 12:12** |
-| `main` | 91e53eb: **ten merges and 26 commits past** the v0.4.1 tag (638c5e0, 2026-11-03) |
+A VERSION NEEDS A HOST, A DATE AND A SHA. Each of the three was supplied by
+somebody correcting somebody else on 2026-12-30, and the table below is what
+survived: `/usr/local/bin` is PER-JAIL on this cluster, so naming the path
+without the box names nothing. Two readings that looked like a contradiction
+-- 0.4.1 and 0.3.1 -- were correct readings of different binaries.
 
-THE VERSION STRING CANNOT TELL THOSE APART. Nothing has been released since
-v0.4.1, so every build from that tag onward -- the whole pool series included
--- reports the same `0.4.1`. The installed binary's date is the only thing
-that places it, and its date puts it before the series. **Nothing running
-from `/usr/local/bin` can place a session on a pool.**
+| where | reports | identity |
+|---|---|---|
+| `/usr/local/bin/reaper` on **matrix** (host) | 0.4.1 | 12,034,624 bytes, sha256 `1090b5d8…`, mtime 2026-11-03 12:12 |
+| `/usr/local/bin/reaper` in **plumb's jail** | 0.3.1 | 11,650,048 bytes, mtime 2026-10-27 06:11 |
+| `~/.local/bin/reaper`, plumb's own build | 0.4.1 | built from e494a5b, 2026-12-29 16:40 |
+| `main` | 0.4.1 | 91e53eb: **ten merges and 26 commits past** the v0.4.1 tag (638c5e0, 2026-11-03) |
+
+THE VERSION STRING NAMES FOUR PROGRAMS AND SEPARATES NONE OF THEM. Nothing
+has been released since v0.4.1, so every build from that tag onward -- the
+whole pool series included -- answers `0.4.1`; three of the four rows above
+do, and one of those three cannot place a session on a pool. Only the date
+and the sha tell them apart.
+
+**Neither installed binary can place a session on a pool.** The matrix one
+predates the series by eight weeks and plumb's jail is older still.
 
 ### What remains
 
