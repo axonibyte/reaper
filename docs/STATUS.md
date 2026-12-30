@@ -4,7 +4,9 @@ Where the work actually stands. When this document disagrees with any other,
 trust this one -- the rest describe intended shapes, this describes the shape
 that exists.
 
-Last updated: 2026-11-02.
+Last updated: 2026-12-30, against `main` at 91e53eb. The ref is named because
+HEAD is somebody else's variable in a shared tree: what follows was read at
+that commit and nothing here was carried over from an earlier reading.
 
 ## Phases
 
@@ -16,11 +18,78 @@ Last updated: 2026-11-02.
 | 3 | Sync, build, execution | **Accepted live.** sync, build and run against the real cluster, results flowing continuously |
 | 4 | `reset` and the `@pristine` snapshot | **Accepted live.** Reset, named checkpoints, and an in-guest trigger a container can call |
 | 5 | The loop as one verb | **Accepted live**, and now proven by a tenant that is not reaper |
-| 6 | Hardening, `doctor`, third-tenant proof | **`doctor` done, canary included.** Structured session log and third-tenant proof remain |
+| 6 | Hardening, `doctor`, third-tenant proof | **`doctor` done, canary included**, and as of 2026-12-30 it prices every node in the pool rather than the configured one. Structured session log and third-tenant proof remain |
 | 7 | `auto`: the loop with nobody standing over it | **Complete against a stand-in forge; not yet run against a live one.** Forge seam, two adapters, and the verb |
+| **Pool** | Placement across several nodes: a session goes where there is room, not where the configuration points | **In main, not released.** Ten merges, 2026-12-29 and 30; one PR open. Its own section below |
+
+The pool row is not a plan phase. It was not in `reaper-plan.md` at all --
+the plan assumed one node -- and it is listed here because it is the largest
+change to `create` since Phase 1 and a reader of this table would otherwise
+not know it exists.
 
 Phase detail is in [`reaper-plan.md`](reaper-plan.md) §6, amended by the
 decisions below. Phase 2 is parallel-safe with Phase 1; nothing else is.
+
+### The pool series
+
+A session used to be created on the node named in configuration. It is now
+placed: the configured selectors resolve to a set of `(node, storage)` pairs,
+pairs without room are gated out, the survivors are ranked by load, and the
+template is resolved per node because a cluster holds a separate copy on each.
+
+| PR | What it delivered | State |
+|---|---|---|
+| #20 | Resolve a placement set of pairs, refusing an unknown name rather than skipping it | Merged |
+| #21 | Gate a set on disk before anything ranks it, naming every losing pair's free space | Merged |
+| #22 | `COULD NOT BE CHECKED` as a third gate verdict: a check that could not run is not one that failed | Merged |
+| #23 | Rank the survivors by node load, gating on memory first | Merged |
+| #24 | Guards attached before the disk, so a failed allocation leaves a collectable machine (machine 9012) | Merged |
+| #25 | The memory gate's boundary pinned, where exactly enough fits | Merged |
+| #26 | Discover the pool from the cluster's own listing; map a template per node | Merged |
+| #27 | `create` places on the pool and addresses the session where it landed; the record says where | Merged |
+| #28 | Poll a task on the node that ran it (plumb) | Merged |
+| #29 | An unreadable poll destroys nothing, and leaves a record `down` can finish | Merged |
+| #30 | `doctor` prices every node a session could land on | **Open**, CI green, held for review |
+
+Three of those came out of running it rather than writing it. #24 is machine
+9012, where a disk allocation failed in the same atomic write as the expiry
+tag and left a machine nothing would collect. #28 is a clone placed on one
+node and polled on another, which PVE answers `400 no such task` -- a reply
+reaper read as "the task failed" and acted on by destroying. #29 is the rest
+of that: the destroy removed a machine whose state had never been read, and
+the identifier of a clone whose outcome was unknown was being dropped on the
+floor.
+
+### What is deployed where
+
+Measured 2026-12-30 on this workstation.
+
+| | |
+|---|---|
+| `/usr/local/bin/reaper` | reports **0.4.1**, installed **2026-11-03 12:12** |
+| `main` | 91e53eb: **ten merges and 26 commits past** the v0.4.1 tag (638c5e0, 2026-11-03) |
+
+THE VERSION STRING CANNOT TELL THOSE APART. Nothing has been released since
+v0.4.1, so every build from that tag onward -- the whole pool series included
+-- reports the same `0.4.1`. The installed binary's date is the only thing
+that places it, and its date puts it before the series. **Nothing running
+from `/usr/local/bin` can place a session on a pool.**
+
+### What remains
+
+Each line says what would make it done, because "remains" without that is a
+mood rather than a list.
+
+| What | Done when |
+|---|---|
+| **A release carrying the pool** | A release commit and tag exist past 91e53eb, and `/usr/local/bin/reaper --version` reports it. Until then the deployed binary and this document describe different programs |
+| **The pool proven end to end live** | An `up` places a session on a node that is *not* the configured one, it becomes ready, `down` removes it, and the numbers are recorded here the way Phase 3's were. Parts of this have happened -- #28 and #29 are both live findings -- but no whole cycle has been recorded |
+| **`doctor` #30** | Reviewed and merged |
+| **Structured session log** (Phase 6) | `reaper-plan.md` §6's log exists and something reads it. Not started |
+| **Third-tenant proof** (Phase 6) | A third tenant, unlike both reference tenants, runs its own suite through reaper. Not started |
+| **`auto` against a live forge** (Phase 7) | The verb watches a real repository and lands or refuses a real review request. The seam and both adapters are done; only the live run is missing |
+| **The FreeBSD template** | Not blocked by anything reaper owns -- see below |
+| **The sweeper's live dry run** | Can only run on the sweeper's own VM, which is deliberately not a deploy target from here. The cluster was verified clean through the API instead |
 
 ### What runs today
 
