@@ -6,6 +6,7 @@
 //! the build when hypervisor vocabulary, OS-specific identifiers or tenant
 //! names appear here, and the forge seam is guarded the same way.
 
+pub mod bytes;
 pub mod config;
 pub mod duration;
 pub mod forge;

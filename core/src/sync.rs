@@ -192,6 +192,11 @@ pub fn push(
         // the rsync builds this runs against; the extra lines are captured and
         // counted here, never shown.
         "--itemize-changes".to_string(),
+        // AND THE COUNTS, which the itemized lines cannot give: `-i` names
+        // what CHANGED and says nothing about how many paths were examined to
+        // find them. That number is the one that explains a twenty-minute
+        // sync of a tree whose delta was three files. See [`moved`].
+        "--stats".to_string(),
         // rsync's own inactivity timeout, and the only thing that bounds the
         // failure this channel actually produces. Twice now a transfer has
         // wedged with both ends idle in select and nothing moving, while the
@@ -430,6 +435,73 @@ pub fn deletions(output: &str) -> usize {
         .lines()
         .filter(|l| l.trim_start().starts_with("*deleting"))
         .count()
+}
+
+/// What one forward sync moved, as rsync itself reports it.
+///
+/// TWO COUNTS, BECAUSE THEY ANSWER DIFFERENT QUESTIONS. `examined` is every
+/// path rsync looked at and is what explains the clock; `transferred` is the
+/// regular files that actually moved and is what explains the wire. On an
+/// incremental sync the first is nearly everything and the second nearly
+/// nothing, which is the case the bare word "synced" could not tell apart:
+/// the same word went out after 39,047 files and after 1,136.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    /// Every path rsync considered, directories included.
+    pub examined: usize,
+    /// Regular files that moved. Directories are not transferred.
+    pub transferred: usize,
+    /// Logical bytes those files carry -- what the tree gained, not what went
+    /// over the wire, which compression and the delta algorithm both change.
+    pub bytes: u64,
+}
+
+/// Read `--stats` out of a sync's output.
+///
+/// `None` WHERE THE FIGURES ARE ABSENT, and never a `Moved` full of zeros. An
+/// rsync that printed no stats block -- an older build, a plan assembled
+/// without `--stats`, output captured from the wrong stream -- has not said
+/// that nothing moved; it has said nothing. Reporting "0 files" for "nobody
+/// can say" is how a silent channel passes for a quiet one, which is the same
+/// confusion the bare word made and the reason this function exists.
+///
+/// Every line is matched on its WHOLE label. `Total file size` is how big the
+/// tree is and `Total transferred file size` is how much of it moved; on an
+/// incremental sync they differ by the entire tree, so a prefix match would
+/// report a sync that moved nothing as one that moved everything.
+pub fn moved(output: &str) -> Option<Moved> {
+    let examined = stat_line(output, "Number of files:")?;
+    let transferred = stat_line(output, "Number of regular files transferred:")?;
+    let bytes = stat_line(output, "Total transferred file size:")?;
+    Some(Moved {
+        examined: usize::try_from(examined).ok()?,
+        transferred: usize::try_from(transferred).ok()?,
+        bytes,
+    })
+}
+
+/// The number rsync wrote after one of its stats labels.
+///
+/// Thousands separators are rsync's own doing and are the reason this is not a
+/// `parse()`: the count that explains a twenty-minute sync arrives as
+/// "39,047". The trailing unit and the parenthesized breakdown are both
+/// dropped, since `Number of files: 4 (reg: 2, dir: 2)` carries one figure and
+/// a decomposition of it.
+fn stat_line(output: &str, label: &str) -> Option<u64> {
+    let rest = output
+        .lines()
+        .map(str::trim_start)
+        .find_map(|l| l.strip_prefix(label))?;
+    let digits: String = rest
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .filter(|c| *c != ',')
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Results, back out.

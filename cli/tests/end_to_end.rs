@@ -150,6 +150,22 @@ exit 0
 # would only test rsync twice.
 printf '%s
 ' "$*" >> "$(dirname "$0")/rsync.log"
+# AND IT ANSWERS LIKE THE PROGRAM WHEN ASKED LIKE THE PROGRAM. Only on
+# --stats, so a reaper that stopped asking would get no figures here either
+# and the sync line would fall back to saying it cannot tell -- which is what
+# the arm about that line then catches. The block is rsync 3.5.1's own shape,
+# measured on this box; the counts are quill's 1,136-file tree.
+case "$*" in
+  *--stats*)
+    # An rsync too old to write a stats block, when a test asks for one.
+    if [ -f "$(dirname "$0")/no-stats" ]; then exit 0; fi
+    printf 'Number of files: 1,136 (reg: 1,100, dir: 36)\n'
+    printf 'Number of created files: 0\n'
+    printf 'Number of regular files transferred: 3\n'
+    printf 'Total file size: 4,096,000 bytes\n'
+    printf 'Total transferred file size: 2,048 bytes\n'
+    ;;
+esac
 exit 0
 "#,
         );
@@ -645,6 +661,76 @@ datasets = ["state"]
 warm_cache = false
 env = { SHARED = "from-the-profile" }
 "#;
+
+/// THE SYNC LINE SAYS WHAT IT MOVED, NOT MERELY THAT IT RAN.
+///
+/// It said the bare word "synced" after a tree of 39,047 files and after one
+/// of 1,136 -- the same word, thirty-five times apart. An operator watching a
+/// sync take twenty minutes could not tell a long scan of an unchanged tree
+/// from a transfer that carried all of it, and rsync knew both figures the
+/// whole time: reaper asked for the itemized output, counted the deletions out
+/// of it, and threw the rest away.
+///
+/// Two counts because they answer different questions, which is quill's
+/// correction and not a flourish: EXAMINED explains the clock, TRANSFERRED
+/// explains the wire. The excludes are named because a file that did not move
+/// because nobody asked for it is the other half of what the operator is
+/// looking at.
+#[test]
+fn the_sync_line_says_what_it_moved() {
+    let h = Harness::new("syncline");
+    write(&h.dir.join(".reaper.toml"), FULL, None);
+    h.ok(&["up"]);
+    h.forget_logs();
+
+    let out = h.ok(&["sync"]);
+    assert!(
+        out.contains("3 of 1136 path(s) moved"),
+        "both counts, in one line, from the figures rsync reported: {out}"
+    );
+    assert!(
+        out.contains("2.0 KiB"),
+        "and the logical bytes those files carried, in the units the rest of \
+         reaper prints: {out}"
+    );
+    assert!(
+        out.contains("excluding /out/, /scratch/"),
+        "and what was never going to move, as the patterns rsync was \
+         actually given: {out}"
+    );
+}
+
+/// AN RSYNC THAT REPORTS NOTHING IS NOT A SYNC THAT MOVED NOTHING.
+///
+/// A build old enough to write no stats block has not said the tree was
+/// unchanged -- it has said nothing, and "0 of 0 path(s) moved" is a sentence
+/// an operator would act on. The quiet channel and the silent one look
+/// identical from the outside, which is the whole defect this line was added
+/// to fix; printing zeros for an absent figure would reintroduce it in a
+/// friendlier font.
+#[test]
+fn a_sync_whose_counts_are_absent_says_so_rather_than_reporting_zero() {
+    let h = Harness::new("syncnostats");
+    write(&h.dir.join(".reaper.toml"), FULL, None);
+    h.ok(&["up"]);
+    h.forget_logs();
+    // The stand-in stops answering with figures, as an older rsync does.
+    write(&h.dir.join("no-stats"), "", None);
+
+    let out = h.ok(&["sync"]);
+    assert!(
+        out.contains("no counts, so what moved is unknown"),
+        "the absence has to be said in words: {out}"
+    );
+    assert!(
+        !out.contains("0 of 0"),
+        "and must never be dressed up as a measurement: {out}"
+    );
+    assert!(
+        out.contains("excluding /out/, /scratch/"),
+        "what was never going to move is still known: {out}"
+    );
+}
 
 #[test]
 fn a_sync_pushes_the_tree_and_brings_results_back() {
