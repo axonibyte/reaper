@@ -200,10 +200,13 @@ impl Proxmox {
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
-                return Err(ProviderError::OutcomeUnknown(format!(
-                    "machine {id} was still running {}s after being asked to stop",
-                    self.config.task_timeout.as_secs()
-                )));
+                return Err(ProviderError::OutcomeUnknown {
+                    detail: format!(
+                        "machine {id} was still running {}s after being asked to stop",
+                        self.config.task_timeout.as_secs()
+                    ),
+                    machine: Some(MachineRef::new(id.to_string())),
+                });
             }
             std::thread::sleep(self.poll_interval);
         }
@@ -1484,9 +1487,15 @@ fn clone_failure(
         // generic timeout's claim that the expiry tag covers this --
         // no tag has been applied yet, so if the clone does finish,
         // nothing will ever collect it.
-        ProviderError::OutcomeUnknown(t) => ProviderError::OutcomeUnknown(format!(
-            "{t}. CAUTION: this was the clone making {id}, which has no expiry tag yet -- if it did finish, {id} exists and nothing will collect it. Check for {id} and destroy it by hand"
-        )),
+        // The machine travels with it. `up` records a session for this
+        // identifier precisely because nothing else can: no expiry tag means
+        // no sweeper, and no record means no `down`.
+        ProviderError::OutcomeUnknown { detail, .. } => ProviderError::OutcomeUnknown {
+            detail: format!(
+                "{detail}. CAUTION: this was the clone making {id}, which has no expiry tag yet -- if it did finish, {id} exists and nothing will collect it. Check for {id} and destroy it by hand"
+            ),
+            machine: Some(machine.clone()),
+        },
         // Known failure: the task itself said so, which licenses a
         // cleanup the way a timeout does not. PVE usually removes the
         // half-made target itself, in which case this is a NotFound

@@ -537,7 +537,7 @@ fn a_task_that_never_finishes_times_out_and_destroys_nothing() {
     let p = provider_for(&pve);
 
     let e = p.start(&MachineRef::new("9001")).unwrap_err();
-    assert!(matches!(e, ProviderError::OutcomeUnknown(_)), "{e}");
+    assert!(matches!(e, ProviderError::OutcomeUnknown { .. }), "{e}");
     assert!(
         pve.vm(9001).is_some(),
         "a timeout must not destroy anything"
@@ -2462,4 +2462,68 @@ fn a_upid_names_the_node_its_task_runs_on() {
     assert_eq!(crate::http::upid_node(upid), Some("mass"));
     assert_eq!(crate::http::upid_node("UPID::0000:task:"), None);
     assert_eq!(crate::http::upid_node("not a upid"), None);
+}
+
+// --- an outcome nobody could read ------------------------------------------
+
+/// A POLL WE COULD NOT READ MUST NOT BE TREATED AS A TASK THAT FAILED.
+///
+/// Measured 2026-12-29: a clone placed on a second node was polled on the
+/// configured one, which answered 400 "no such task". `clone_failure` had two
+/// branches -- unknown outcome, which leaves the machine alone, and
+/// everything else, which DESTROYS and reports "nothing was left behind".
+/// The 400 landed in the second, so reaper destroyed a machine whose state it
+/// had never read and then asserted the one thing nobody knew.
+///
+/// The destroy is the part that matters. A wrong message is a bad day; a
+/// destroy on an unknown outcome removes a machine that may be fine, or
+/// removes whatever now holds that identifier somewhere else.
+#[test]
+fn a_clone_whose_task_cannot_be_read_is_not_destroyed() {
+    let pve = pve_with_template();
+    let p = provider_for(&pve);
+
+    // Every status poll is denied the way a node denies a task it does not
+    // have -- 400, "no such task". Persistently, so the loop's tolerance for a
+    // blink is exhausted and it has to decide what an unreadable poll means.
+    pve.deny_task_status(99);
+
+    let before = pve.calls().len();
+    let e = p
+        .create(&request("a-session", 1_700_000_000))
+        .expect_err("the task cannot be read");
+
+    // THE OUTCOME IS NAMED AS UNKNOWN, not as a failure, AND IT NAMES THE
+    // MACHINE. The identifier is what `up` records and `down` aims at; prose
+    // in the message is not something another process can act on.
+    let reaper_core::provider::ProviderError::OutcomeUnknown { machine, .. } = &e else {
+        panic!("an unreadable poll must be an unknown outcome, not a failure: {e:?}");
+    };
+    // Not a literal: the one the stand-in actually made, so a provider that
+    // reported some other identifier could not pass by coincidence.
+    let made: Vec<String> = pve.with_state(|s| s.vms.keys().map(|i| i.to_string()).collect());
+    assert_eq!(
+        machine.as_ref().map(|m| m.as_str().to_string()),
+        made.last().cloned(),
+        "the unknown outcome must name the machine the clone was making"
+    );
+
+    let text = e.to_string();
+    assert!(text.contains("UNKNOWN"), "it must say so in words: {text}");
+    assert!(
+        text.contains("may exist"),
+        "and say the machine may be there: {text}"
+    );
+
+    // AND NOTHING WAS DESTROYED. This is the assertion the incident is about.
+    let destroys: Vec<_> = pve
+        .calls()
+        .into_iter()
+        .skip(before)
+        .filter(|(m, _)| m == "DELETE")
+        .collect();
+    assert!(
+        destroys.is_empty(),
+        "a destroy was sent for a machine whose outcome was never read: {destroys:?}"
+    );
 }

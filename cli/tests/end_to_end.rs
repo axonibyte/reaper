@@ -2280,6 +2280,61 @@ fn up_fails_loudly_when_the_token_may_not_read_the_guest_agent() {
 }
 
 #[test]
+fn a_create_whose_outcome_is_unknown_leaves_a_session_down_can_finish() {
+    let h = Harness::new("unknownoutcome");
+    // Every poll of the clone's task is denied the way a node denies a task
+    // it does not have -- 400, "no such task" -- and the loop gives up after
+    // three. Exactly three, so the destroy later in this test can still be
+    // waited on: the subject here is the clone, not the stand-in.
+    //
+    // Whether the machine exists is then unknown to reaper. In this stand-in
+    // it DOES, which is the case that costs something: it carries this
+    // session's name and no expiry tag, so no sweeper will ever collect it.
+    h.hypervisor.deny_task_status(3);
+
+    let err = h.fails(&["up"]);
+    assert!(
+        err.contains("UNKNOWN"),
+        "an unreadable poll is an unknown outcome, and the operator has to be told \
+         that plainly rather than reading it as a failure: {err}"
+    );
+    assert!(
+        err.contains("down"),
+        "and told the way out, since this is the one case they cannot wait out: {err}"
+    );
+
+    let machine = h
+        .hypervisor
+        .machine_named("a-project")
+        .expect("the clone finished -- only its task could not be read");
+
+    // THE RECORD IS THE WAY BACK. `up` used to return the error having written
+    // nothing: no record meant `down` had nothing to aim at, no expiry tag
+    // meant the sweeper would not act, and the operator's only instruments
+    // were the identifier in the error text and the hypervisor's own console.
+    let listed = h.ok(&["list"]);
+    assert!(
+        listed.contains("a-project"),
+        "a machine that may exist must leave a session behind: {listed}"
+    );
+    // `list` names the session; the record has to name the MACHINE, which is
+    // the thing `down` is aimed by. Read from the store rather than inferred
+    // from a verb's prose.
+    let stored = std::fs::read_to_string(h.dir.join("sessions.json")).expect("store");
+    assert!(
+        stored.contains(&format!("\"{machine}\"")),
+        "the record must name the machine the clone actually made: {stored} \
+         (machine {machine})"
+    );
+
+    let said = h.ok(&["down"]);
+    assert!(
+        h.hypervisor.machine_named("a-project").is_none(),
+        "`down` must be able to finish the job the create could not: {said}"
+    );
+}
+
+#[test]
 fn down_spares_a_machine_the_pool_gave_away_and_forgets_the_record() {
     let h = Harness::new("downrecycled");
     h.ok(&["up"]);

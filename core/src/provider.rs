@@ -108,7 +108,20 @@ pub enum ProviderError {
     /// failure and destroy. A name is read before a payload. The cause --
     /// timeout or unreadable poll, the task handle, the node -- rides in the
     /// message.
-    OutcomeUnknown(String),
+    OutcomeUnknown {
+        detail: String,
+        /// The machine the unknown outcome is about, where one is implicated.
+        ///
+        /// A clone whose task could not be read may have finished, in which
+        /// case a machine with this identifier exists. It carries no expiry
+        /// tag yet, so the sweeper will never collect it, and the caller
+        /// writes no session record for a create that failed -- between them
+        /// that is a machine nothing can reach. The identifier is the one
+        /// thing that makes it reachable, so it travels structurally and not
+        /// only as prose inside `detail`. `None` where no single machine is
+        /// implicated, as with a status poll that has no subject.
+        machine: Option<MachineRef>,
+    },
     /// The request never got an answer.
     Transport(String),
     /// The provider answered, and the answer was a refusal or a surprise.
@@ -120,13 +133,25 @@ pub enum ProviderError {
     Config(String),
 }
 
+impl ProviderError {
+    /// An unknown outcome that implicates no particular machine.
+    pub fn unknown(detail: impl Into<String>) -> Self {
+        ProviderError::OutcomeUnknown {
+            detail: detail.into(),
+            machine: None,
+        }
+    }
+}
+
 impl fmt::Display for ProviderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProviderError::Refused(m) => write!(f, "refused: {m}"),
             ProviderError::Unauthorized(m) => write!(f, "not authorized: {m}"),
             ProviderError::NotFound(m) => write!(f, "not found: {m}"),
-            ProviderError::OutcomeUnknown(m) => write!(f, "outcome unknown: {m}"),
+            ProviderError::OutcomeUnknown { detail, .. } => {
+                write!(f, "outcome unknown: {detail}")
+            }
             ProviderError::Transport(m) => write!(f, "transport failure: {m}"),
             ProviderError::Api { status, message } => write!(f, "api error {status}: {message}"),
             ProviderError::Config(m) => write!(f, "provider configuration: {m}"),
