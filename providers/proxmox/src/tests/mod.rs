@@ -1889,6 +1889,74 @@ fn a_diskless_template_cannot_boot_a_clone_and_says_so() {
 /// other node sat below the floor diagnosed healthy and the operator found out
 /// from an `up` that refused. `create` chooses across the pool; the report has
 /// to price across the pool.
+/// A POOL NODE THAT DOES NOT OFFER A STORAGE IS SAID, NOT SKIPPED.
+///
+/// fable's finding on PR 30: a mutant that drops this branch entirely survived
+/// 424 green tests. The cell beside this one asserts that exactly one storage
+/// FAILS and that the configured node still passes, and both of those hold
+/// with the branch gone -- the node simply vanishes from the report. Silence
+/// is the one answer a report must never give, and nothing was asserting
+/// against it.
+///
+/// THE RULING THIS ENCODES (fable, reaper-pool/111): the Warn stands rather
+/// than becoming a Fail, because the pool is built from offered pairs -- a
+/// pair lacking its own storage cannot resolve in the first place -- so the
+/// only case that reaches this branch is a storage OUTSIDE the pair, such as
+/// the one a template's disk sits on. That is an observation about the
+/// cluster, not a refusal reaper can support.
+#[test]
+fn a_pool_node_that_does_not_offer_a_storage_is_named_rather_than_skipped() {
+    let pve = pve_with_template();
+    pve.add_node_with_memory("othernode", "some-storage", 500 * GIB, 16 * GIB);
+    pve.copy_template_to("9000", "othernode");
+
+    let config = Config {
+        placement: vec![crate::placement::Selector::Storage("some-storage".into())],
+        api: pve.url(),
+        node: NODE.to_string(),
+        pool: POOL.to_string(),
+        ids: IdRange::new(9000, 9099).unwrap(),
+        token_file: "/dev/null".into(),
+        data_storage: Some("some-storage".to_string()),
+        data_bus: "virtio1".to_string(),
+        min_free_gb: 10,
+        tls: Tls::Insecure,
+        task_timeout: Duration::from_secs(2),
+        sweep_within: Duration::from_secs(900),
+        request_timeout: Duration::from_secs(5),
+    };
+    let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
+    p.set_poll_interval(Duration::from_millis(5));
+
+    let f = p.diagnose(&[RegisteredGuest {
+        name: "g".into(),
+        template: "9000".into(),
+    }]);
+
+    // The template's disk lives on stand-in-storage, which only the configured
+    // node has. othernode is in the pool and cannot hold it.
+    let said: Vec<&Finding> = find(&f, "storage")
+        .into_iter()
+        .filter(|x| x.health == Health::Warn)
+        .collect();
+    assert_eq!(
+        said.len(),
+        1,
+        "the unpriceable pair must produce exactly one line, not silence and not a pile: {f:?}"
+    );
+    assert!(
+        said[0].detail.contains("othernode") && said[0].detail.contains("stand-in-storage"),
+        "and it must name BOTH the node and the storage, since the operator's next \
+         question is which pair: {:?}",
+        said[0].detail
+    );
+    assert!(
+        said[0].detail.contains("could not be priced"),
+        "and say what was not done, rather than implying a measurement: {:?}",
+        said[0].detail
+    );
+}
+
 #[test]
 fn a_pool_node_short_of_room_fails_the_diagnosis_too() {
     let pve = pve_with_template();
