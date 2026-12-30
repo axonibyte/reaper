@@ -1233,12 +1233,21 @@ impl Provider for Proxmox {
         // Stage 3b: the placement pool, resolved against what the cluster
         // actually offers.
         //
-        // REPORTED BEFORE IT IS USED, deliberately. The create path still
-        // places on the configured node; this stage exists so an operator can
-        // see the pool their selectors resolve to, and whether every template
-        // they need exists on every node in it, BEFORE anything switches over.
-        // A configuration key whose effect cannot be observed until it changes
-        // behavior is one nobody can verify in advance.
+        // THIS IS WHERE SESSIONS GO. The paragraph here used to say the create
+        // path still placed on the configured node and that this stage was a
+        // preview "before anything switches over" -- true when it was written
+        // and false since `create` started asking `choose`. A report that
+        // describes behavior the code no longer has is worse than no report:
+        // it reads perfectly and sends the operator to the wrong node.
+        //
+        // What it is for now is unchanged in substance: an operator sees the
+        // pool their selectors resolve to and whether every template they need
+        // exists on every node in it, and Stage 4 prices every node in it.
+        // Every node a session could land on, and every (node, storage) the
+        // cluster offers. Empty until the pool resolves, and Stage 4 says what
+        // it does with an empty one.
+        let mut pool_nodes: std::collections::BTreeSet<String> = Default::default();
+        let mut offered: Vec<crate::placement::Pair> = Vec::new();
         match self.client.get("/cluster/resources?type=storage") {
             Err(e) => push(
                 "placement",
@@ -1271,6 +1280,10 @@ impl Provider for Proxmox {
                                 },
                             ),
                             Ok(pool) => {
+                                // Stage 4 prices every node in it, so it has
+                                // to outlive this arm.
+                                pool_nodes = pool.iter().map(|p| p.node.clone()).collect();
+                                offered = found.pairs.clone();
                                 push(
                                     "placement",
                                     Health::Ok,
@@ -1333,29 +1346,71 @@ impl Provider for Proxmox {
                 "data_storage is not set, and every session asks for a data disk -- up would refuse each one".to_string());
         }
         let floor = u64::from(self.config.min_free_gb) * GIB;
+
+        // A STORAGE NAME IS NOT ONE STORAGE, AND THE REPORT IS ABOUT WHERE
+        // SESSIONS GO. `local-zfs` exists on every node of this cluster and
+        // each copy has its own room: measured 2026-12-29, 202.5 GiB free on
+        // one node and 85.5 on the other under that one name. Priced on the
+        // configured node alone -- which is what this loop did -- a pool whose
+        // other node is below the floor reported healthy, and the operator
+        // learned otherwise from an `up` that refused. The create path chooses
+        // across the pool, so the report has to price across the pool.
+        //
+        // With no pool (the listing could not be read, or the selectors
+        // resolved to nothing) the configured node is all there is to price,
+        // and Stage 3b has already said why the pool is missing.
+        let priced: Vec<String> = if pool_nodes.is_empty() {
+            vec![self.node().to_string()]
+        } else {
+            pool_nodes.iter().cloned().collect()
+        };
         for (storage, template_need) in storages {
-            match self
-                .client
-                .get(&format!("/nodes/{}/storage/{storage}/status", self.node()))
-            {
-                Ok(status) => match status.get("avail").and_then(Value::as_u64) {
-                    Some(avail) if avail < floor + template_need => {
-                        push("storage", Health::Fail, format!(
-                            "{storage} has {} free, under the {} floor plus the {} a clone would take: sessions will be refused",
-                            gib(avail), gib(floor), gib(template_need)
-                        ))
-                    }
-                    Some(avail) => push("storage", Health::Ok, format!(
-                        "{storage} has {} free ({} floor)",
-                        gib(avail), gib(floor)
+            for node in &priced {
+                // A node that does not offer this storage has no figure to
+                // give, and that is reported as what it is and nothing more.
+                //
+                // NOT A FAILURE, BECAUSE NOTHING HERE MEASURED ONE. Templates
+                // commonly sit on a storage that exists on one node only,
+                // while the clone's target is the pair's storage -- whether
+                // such a clone is refused is a question about the hypervisor
+                // that this provider has not asked. Calling it a Fail would
+                // put a red line in front of an operator whose site is fine,
+                // which is the same defect as the one above with the sign
+                // flipped: a report that describes something other than the
+                // system. Stage 3b prints what it passed over and why.
+                if !offered.is_empty()
+                    && !offered
+                        .iter()
+                        .any(|p| p.node == *node && p.storage == storage)
+                {
+                    push("storage", Health::Warn, format!(
+                        "{node} does not offer storage {storage}, so its room there could not be priced (the placement lines above say what this cluster offers)"
+                    ));
+                    continue;
+                }
+                match self
+                    .client
+                    .get(&format!("/nodes/{node}/storage/{storage}/status"))
+                {
+                    Ok(status) => match status.get("avail").and_then(Value::as_u64) {
+                        Some(avail) if avail < floor + template_need => {
+                            push("storage", Health::Fail, format!(
+                                "{storage} on {node} has {} free, under the {} floor plus the {} a clone would take: sessions placed there will be refused",
+                                gib(avail), gib(floor), gib(template_need)
+                            ))
+                        }
+                        Some(avail) => push("storage", Health::Ok, format!(
+                            "{storage} on {node} has {} free ({} floor)",
+                            gib(avail), gib(floor)
+                        )),
+                        None => push("storage", Health::Warn, format!(
+                            "{storage} on {node} answered without a free-space figure; room checks will proceed unchecked against it"
+                        )),
+                    },
+                    Err(e) => push("storage", Health::Fail, format!(
+                        "{storage} on {node} did not answer: {e}"
                     )),
-                    None => push("storage", Health::Warn, format!(
-                        "{storage} answered without a free-space figure; room checks will proceed unchecked against it"
-                    )),
-                },
-                Err(e) => push("storage", Health::Fail, format!(
-                    "{storage} did not answer: {e}"
-                )),
+                }
             }
         }
 
