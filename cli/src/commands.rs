@@ -1464,7 +1464,46 @@ pub fn sync(session: Option<String>, manifest_path: Option<PathBuf>) -> Result<(
             // And straight back, so a session that already holds results hands
             // them over on the first sync rather than waiting for a run.
             results_plan(&cfg, &ssh, &rsh, s, &results, &tree)?.run()?;
-            say!("{}: synced", s.name);
+
+            // WHAT IT MOVED, NOT THAT IT RAN. The bare word "synced" went out
+            // after a tree of 39,047 files and after one of 1,136 -- the same
+            // word, thirty-five times apart -- so an operator watching a sync
+            // take twenty minutes could not tell a long scan of an unchanged
+            // tree from a transfer that moved all of it. rsync knows both
+            // figures and reaper was throwing them away.
+            //
+            // Two counts because they answer different questions: EXAMINED is
+            // the clock, TRANSFERRED is the wire. And the excludes, because a
+            // file that did not move because nobody asked for it to move is
+            // the other half of what the operator is looking at.
+            // THE PATTERNS AS RSYNC RECEIVES THEM. The results directory is
+            // excluded anchored, `/out/`, and the tenant's own patterns go
+            // through verbatim -- so printing the bare name for one and the
+            // raw pattern for the others would show the operator two
+            // different things under one heading, when the question they are
+            // answering is what rsync was actually told.
+            let excluded: Vec<String> = std::iter::once(format!("/{}/", sync::RESULTS))
+                .chain(manifest.sync_exclude.iter().cloned())
+                .collect();
+            match sync::moved(&pushed) {
+                Some(m) => say!(
+                    "{}: synced -- {} of {} path(s) moved, {}, excluding {}",
+                    s.name,
+                    m.transferred,
+                    m.examined,
+                    reaper_core::bytes::format(m.bytes),
+                    excluded.join(", ")
+                ),
+                // NOT REPORTED AS A SYNC THAT MOVED NOTHING. An rsync build
+                // that writes no stats block has not said the tree was
+                // unchanged; it has said nothing, and those read identically
+                // to anyone who is told "0 of 0".
+                None => say!(
+                    "{}: synced -- rsync reported no counts, so what moved is unknown (excluding {})",
+                    s.name,
+                    excluded.join(", ")
+                ),
+            }
             Ok(())
         };
         if let Err(e) = attempt() {

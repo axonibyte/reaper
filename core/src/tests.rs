@@ -960,6 +960,128 @@ cd+++++++++ src/new/
     );
 }
 
+/// WHAT A SYNC MOVED, READ FROM RSYNC RATHER THAN FROM REAPER'S BELIEFS.
+///
+/// `reaper sync` said the bare word "synced" after wren's 39,047 files and
+/// after quill's 1,136 -- the same word, thirty-five times apart, and the
+/// operator could not tell a twenty-minute incremental scan from a transfer
+/// that moved the tree. quill's correction is why there are two counts and not
+/// one: EXAMINED explains the clock, TRANSFERRED explains the wire, and on an
+/// incremental sync the first is nearly everything while the second is nearly
+/// nothing.
+#[test]
+fn what_a_sync_moved_is_read_from_rsyncs_own_stats() {
+    // Measured from rsync 3.5.1 on this box, verbatim, including the blank
+    // line and the summary rsync writes after the stats block.
+    let out = "\
+>f++++++++++ one.txt
+cd++++++++++ sub/
+>f++++++++++ sub/two.txt
+
+Number of files: 4 (reg: 2, dir: 2)
+Number of created files: 3 (reg: 2, dir: 1)
+Number of deleted files: 0
+Number of regular files transferred: 2
+Total file size: 12 bytes
+Total transferred file size: 12 bytes
+Literal data: 12 bytes
+Matched data: 0 bytes
+File list size: 0
+Total bytes sent: 237
+Total bytes received: 69
+
+sent 237 bytes  received 69 bytes  612.00 bytes/sec
+total size is 12  speedup is 0.04
+";
+    let m = sync::moved(out).expect("rsync reported its stats");
+    assert_eq!(
+        m.examined, 4,
+        "every path rsync looked at, which is the clock"
+    );
+    assert_eq!(m.transferred, 2, "the regular files that actually moved");
+    assert_eq!(m.bytes, 12, "the logical bytes those files carry");
+
+    // THE INCREMENTAL CASE, which is the one the bare word hid: a long scan
+    // that moved nothing at all.
+    let quiet = "\
+Number of files: 39,047 (reg: 35,001, dir: 4,046)
+Number of regular files transferred: 0
+Total transferred file size: 0 bytes
+";
+    let m = sync::moved(quiet).expect("stats with thousands separators are still stats");
+    assert_eq!(
+        m.examined, 39_047,
+        "rsync writes large counts with separators and this is the count that explains a twenty-minute sync"
+    );
+    assert_eq!(m.transferred, 0);
+    assert_eq!(m.bytes, 0);
+}
+
+/// AN ABSENT FIGURE IS NOT A ZERO.
+///
+/// An rsync that printed no stats block -- an older build, a plan assembled
+/// without `--stats`, output captured from the wrong stream -- must not be
+/// read as a sync that moved nothing. "Nothing moved" is a finding; "nobody
+/// can say" is a different one, and reporting the first for the second is how
+/// a silent channel passes for a quiet one.
+#[test]
+fn a_sync_with_no_stats_block_is_unknown_rather_than_empty() {
+    assert!(
+        sync::moved("").is_none(),
+        "no output at all cannot say what moved"
+    );
+    assert!(
+        sync::moved(">f.st...... src/main.rs\n*deleting   src/gone.rs\n").is_none(),
+        "itemized lines alone say what changed, never how much was examined"
+    );
+    // Half a stats block is still not an answer: the examined count without
+    // the transferred count cannot make the line this feature exists for.
+    assert!(
+        sync::moved("Number of files: 4 (reg: 2, dir: 2)\n").is_none(),
+        "a partial stats block is a partial reading, not a complete one with zeros in it"
+    );
+}
+
+/// `Total file size` IS NOT `Total transferred file size`.
+///
+/// The first is how big the tree is; the second is how much of it moved. On an
+/// incremental sync they differ by the whole tree, and a reader that matched
+/// the shorter prefix would report a sync that moved nothing as one that moved
+/// everything -- the exact reassurance this line exists to stop giving.
+#[test]
+fn the_size_of_the_tree_is_not_the_size_of_what_moved() {
+    let out = "\
+Number of files: 4 (reg: 2, dir: 2)
+Number of regular files transferred: 0
+Total file size: 4,096,000 bytes
+Total transferred file size: 0 bytes
+";
+    let m = sync::moved(out).expect("stats");
+    assert_eq!(
+        m.bytes, 0,
+        "nothing moved, however large the tree it looked at"
+    );
+}
+
+/// The figures cannot be read if they were never asked for.
+#[test]
+fn the_forward_plan_asks_rsync_for_its_stats() {
+    let plan = sync::push(
+        "rsync",
+        Path::new("/state/rsh"),
+        &ssh_to("192.0.2.1"),
+        Path::new("/home/tree"),
+        "/pool/work/a-project",
+        &[],
+    );
+    assert!(
+        plan.args.contains(&"--stats".to_string()),
+        "without it rsync says nothing about how many files it examined, and \
+         the sync line falls back to saying nothing: {:?}",
+        plan.args
+    );
+}
+
 #[test]
 fn clearing_the_results_directory_empties_it_and_keeps_it() {
     let dir = scratch("clear-results");
@@ -1612,6 +1734,21 @@ fn a_real_round_trip_keeps_results_and_mirrors_deletions() {
         sync::deletions(&second),
         1,
         "the removal must be visible, not merely done: {second}"
+    );
+    // AND THE SAME FOR WHAT MOVED, against real rsync rather than a sample.
+    // This second push is quill's case exactly: a tree examined end to end for
+    // a delta of nothing, which under the old bare word was indistinguishable
+    // from a push that carried the whole tree.
+    let m = sync::moved(&second).expect("real rsync reports its stats: {second}");
+    assert_eq!(
+        m.transferred, 0,
+        "nothing moved on this push -- a file was removed, not sent: {second}"
+    );
+    assert_eq!(m.bytes, 0, "and so nothing was carried: {second}");
+    assert!(
+        m.examined > 1,
+        "but the whole tree was still examined, which is the figure that \
+         explains the clock: {second}"
     );
     assert!(remote.join("out/trace.json").exists(), "still protected");
 
