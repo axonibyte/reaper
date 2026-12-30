@@ -537,7 +537,7 @@ fn a_task_that_never_finishes_times_out_and_destroys_nothing() {
     let p = provider_for(&pve);
 
     let e = p.start(&MachineRef::new("9001")).unwrap_err();
-    assert!(matches!(e, ProviderError::Timeout(_)), "{e}");
+    assert!(matches!(e, ProviderError::OutcomeUnknown(_)), "{e}");
     assert!(
         pve.vm(9001).is_some(),
         "a timeout must not destroy anything"

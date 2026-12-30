@@ -200,7 +200,7 @@ impl Proxmox {
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
-                return Err(ProviderError::Timeout(format!(
+                return Err(ProviderError::OutcomeUnknown(format!(
                     "machine {id} was still running {}s after being asked to stop",
                     self.config.task_timeout.as_secs()
                 )));
@@ -1484,7 +1484,7 @@ fn clone_failure(
         // generic timeout's claim that the expiry tag covers this --
         // no tag has been applied yet, so if the clone does finish,
         // nothing will ever collect it.
-        ProviderError::Timeout(t) => ProviderError::Timeout(format!(
+        ProviderError::OutcomeUnknown(t) => ProviderError::OutcomeUnknown(format!(
             "{t}. CAUTION: this was the clone making {id}, which has no expiry tag yet -- if it did finish, {id} exists and nothing will collect it. Check for {id} and destroy it by hand"
         )),
         // Known failure: the task itself said so, which licenses a

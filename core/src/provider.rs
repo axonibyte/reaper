@@ -89,13 +89,26 @@ pub enum ProviderError {
     /// The credential was rejected, or does not carry the needed right.
     Unauthorized(String),
     NotFound(String),
-    /// An operation was still running when we stopped waiting.
+    /// THE OUTCOME IS UNKNOWN AND THE MACHINE MAY EXIST.
     ///
-    /// Distinct from every other failure on purpose. A timeout means the state
-    /// of the machine is *unknown*, so the caller must not respond by
-    /// destroying things; the expiry tag and the sweeper exist for exactly
-    /// this case.
-    Timeout(String),
+    /// Distinct from every other failure on purpose: the caller must not
+    /// respond by destroying things, because it does not know whether there
+    /// is anything there. The expiry tag and the sweeper exist for this case.
+    ///
+    /// NAMED FOR ITS CONTRACT, NOT FOR A CAUSE. It was `Timeout`, and two
+    /// different things reach it: an operation still running when we stopped
+    /// waiting, and a task whose status could not be READ -- a poll answered
+    /// 400 by a node that never ran it. Both leave the same question, "may
+    /// the machine exist", which is the only thing a caller acts on, so they
+    /// merge on consequence rather than reserving on cause.
+    ///
+    /// Under the old name a reader met "timeout" before the payload and
+    /// re-derived the conflation this merge removes: a 400 is not a timeout,
+    /// so an error saying so invites the next person to handle it as a
+    /// failure and destroy. A name is read before a payload. The cause --
+    /// timeout or unreadable poll, the task handle, the node -- rides in the
+    /// message.
+    OutcomeUnknown(String),
     /// The request never got an answer.
     Transport(String),
     /// The provider answered, and the answer was a refusal or a surprise.
@@ -113,7 +126,7 @@ impl fmt::Display for ProviderError {
             ProviderError::Refused(m) => write!(f, "refused: {m}"),
             ProviderError::Unauthorized(m) => write!(f, "not authorized: {m}"),
             ProviderError::NotFound(m) => write!(f, "not found: {m}"),
-            ProviderError::Timeout(m) => write!(f, "timed out: {m}"),
+            ProviderError::OutcomeUnknown(m) => write!(f, "outcome unknown: {m}"),
             ProviderError::Transport(m) => write!(f, "transport failure: {m}"),
             ProviderError::Api { status, message } => write!(f, "api error {status}: {message}"),
             ProviderError::Config(m) => write!(f, "provider configuration: {m}"),
