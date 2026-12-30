@@ -73,9 +73,14 @@ without the box names nothing. Two readings that looked like a contradiction
 | where | reports | identity |
 |---|---|---|
 | `/usr/local/bin/reaper` on **matrix** (host) | 0.4.1 | 12,034,624 bytes, sha256 `1090b5d8…`, mtime 2026-11-03 12:12 |
-| `/usr/local/bin/reaper` in **plumb's jail** | 0.3.1 | 11,650,048 bytes, mtime 2026-10-27 06:11 |
-| `~/.local/bin/reaper`, plumb's own build | 0.4.1 | built from e494a5b, 2026-12-29 16:40 |
+| `/usr/local/bin/reaper` in **plumb's jail** | 0.3.1 | 11,650,048 bytes, mtime 2026-10-27 06:11 — *plumb's reading* |
+| `~/.local/bin/reaper`, **plumb's own build** | 0.4.1 | 12,221,208 bytes, sha256 `06f45ea9…`, built from e494a5b, 2026-12-29 16:40 — *plumb's reading* |
 | `main` | 0.4.1 | 91e53eb: **ten merges and 26 commits past** the v0.4.1 tag (638c5e0, 2026-11-03) |
+
+The last two rows are plumb's measurements and are marked as such: those
+binaries are in a jail this host cannot see, so repeating them here without
+the attribution would turn somebody else's reading into this document's own.
+Rows one and four were read from the files on matrix.
 
 THE VERSION STRING NAMES FOUR PROGRAMS AND SEPARATES NONE OF THEM. Nothing
 has been released since v0.4.1, so every build from that tag onward -- the
