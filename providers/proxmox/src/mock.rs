@@ -111,6 +111,14 @@ pub struct State {
     /// neighbour stays roomy -- without this, an accounting bug that summed
     /// everything against one figure would pass every test.
     pub storage_avail_named: BTreeMap<String, u64>,
+    /// Free space for ONE (node, storage), overriding the figure by name.
+    ///
+    /// A storage name is not one storage. `local-zfs` exists on every node of
+    /// this cluster and each copy has its own room -- measured 2026-12-29:
+    /// 202.5 GiB free on one node and 85.5 on the other, under the same name.
+    /// A stand-in keyed by name alone cannot hold that, and so could not tell
+    /// a reader that prices one node from one that prices the pool.
+    pub storage_avail_by_pair: BTreeMap<(String, String), u64>,
     /// The node this stand-in cluster reports itself as.
     ///
     /// The per-VM routes match any node in the path, so nothing needed one
@@ -197,6 +205,7 @@ impl MockPve {
             disk_allocation_fails: false,
             storage_avail_bytes: 4 * 1024 * 1024 * 1024 * 1024,
             storage_avail_named: BTreeMap::new(),
+            storage_avail_by_pair: BTreeMap::new(),
             node: "somenode".to_string(),
             // Both storages the suite names: the template's and the one
             // sessions are configured onto. A cluster that does not offer a
@@ -373,6 +382,15 @@ task_timeout = "5s"
     /// How much room every storage claims to have.
     pub fn storage_has(&self, bytes: u64) {
         self.state.lock().expect("mock state").storage_avail_bytes = bytes;
+    }
+
+    /// One (node, storage) pair's free space, leaving its copies on other
+    /// nodes alone. The only way to say "this storage is short HERE".
+    pub fn storage_on_node_has(&self, node: &str, name: &str, bytes: u64) {
+        self.with_state(|s| {
+            s.storage_avail_by_pair
+                .insert((node.to_string(), name.to_string()), bytes);
+        });
     }
 
     /// One storage's free space, leaving every other storage on the default.
@@ -677,11 +695,7 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                     // placement gate prices a pair from them. Derived from
                     // the same figure the per-storage status route answers
                     // with, so the two cannot disagree about one storage.
-                    let avail = s
-                        .storage_avail_named
-                        .get(name)
-                        .copied()
-                        .unwrap_or(s.storage_avail_bytes);
+                    let avail = avail_of(s, node, name);
                     let mut row = json!({
                         "type": "storage",
                         "id": format!("storage/{node}/{name}"),
@@ -811,12 +825,8 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
 
         // How much room a storage has. The stand-in is generous unless a test
         // says otherwise, so only the tests that care have to arrange it.
-        ("GET", ["nodes", _node, "storage", storage, "status"]) => {
-            let avail = s
-                .storage_avail_named
-                .get(*storage)
-                .copied()
-                .unwrap_or(s.storage_avail_bytes);
+        ("GET", ["nodes", node, "storage", storage, "status"]) => {
+            let avail = avail_of(s, node, storage);
             if avail == 0 {
                 return (500, json!({"errors": "storage is not online"}));
             }
@@ -1004,6 +1014,20 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             json!({ "errors": format!("unrouted: {method} {path_only}") }),
         ),
     }
+}
+
+/// What one node says this storage has free.
+///
+/// THE ONE PLACE THAT ANSWERS IT. The per-storage status route and the cluster
+/// listing both report free space, and a stand-in whose two reporters could
+/// disagree about one storage would let a provider pass by reading the
+/// friendlier of them. Pair first, then the figure by name, then the default.
+fn avail_of(s: &State, node: &str, storage: &str) -> u64 {
+    s.storage_avail_by_pair
+        .get(&(node.to_string(), storage.to_string()))
+        .or_else(|| s.storage_avail_named.get(storage))
+        .copied()
+        .unwrap_or(s.storage_avail_bytes)
 }
 
 fn lookup(s: &State, id: &str) -> Option<Vm> {
