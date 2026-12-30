@@ -629,6 +629,27 @@ fn a_session_whose_storage_cannot_be_built_is_not_reported_as_ready() {
 // ---------------------------------------------------------------------------
 
 /// A manifest with both verbs, two caches, a sync exclusion and a cold profile.
+/// The same shape as `FULL` with DIFFERENT excludes, so the sync line can be
+/// required to name this tenant's and not another's. One manifest cannot tell
+/// a reported list from a remembered one.
+const OTHER_EXCLUDES: &str = r#"
+schema = 1
+project = "a-project"
+guests = ["a-guest"]
+exec = "container"
+
+[build]
+image = "docker.io/library/toolchain@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+cmd = "make build"
+
+[run]
+exec = "host"
+cmd = "make check"
+
+[sync]
+exclude = ["/vendor/", "/node_modules/"]
+"#;
+
 const FULL: &str = r#"
 schema = 1
 project = "a-project"
@@ -676,6 +697,33 @@ env = { SHARED = "from-the-profile" }
 /// explains the wire. The excludes are named because a file that did not move
 /// because nobody asked for it is the other half of what the operator is
 /// looking at.
+/// THE EXCLUDES IN THE LINE ARE THIS TENANT'S, NOT A LITERAL.
+///
+/// fable's finding on PR 32: the arm beside this one asserts the line contains
+/// `excluding /out/, /scratch/`, which is exactly what a mutant printing that
+/// string would also produce. One manifest cannot tell a reported list from a
+/// remembered one, so this drives a DIFFERENT tenant and requires its own
+/// patterns -- and requires that the other tenant's are absent, because a line
+/// printing both would pass a containment check while naming excludes that
+/// have nothing to do with this sync.
+#[test]
+fn the_sync_line_names_this_tenants_excludes() {
+    let h = Harness::new("syncexcl");
+    write(&h.dir.join(".reaper.toml"), OTHER_EXCLUDES, None);
+    h.ok(&["up"]);
+    h.forget_logs();
+
+    let out = h.ok(&["sync"]);
+    assert!(
+        out.contains("excluding /out/, /vendor/, /node_modules/"),
+        "the patterns this manifest declared, in the order rsync got them: {out}"
+    );
+    assert!(
+        !out.contains("/scratch/"),
+        "and not another manifest's, which a hard-coded line would still carry: {out}"
+    );
+}
+
 #[test]
 fn the_sync_line_says_what_it_moved() {
     let h = Harness::new("syncline");
