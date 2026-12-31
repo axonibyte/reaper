@@ -220,6 +220,7 @@ pub fn up(
     // half-finished set, and that is answered where it actually bites, in the
     // verbs -- a run of three shards out of four must not report a green
     // suite. See `every_job_has_a_session`.
+    let mut not_ready: Vec<String> = Vec::new();
     for (g, job, name) in planned {
         if let Some(existing) = store.get(&name)? {
             // Whose record is this? Session names are {project}-{guest} (or
@@ -455,7 +456,9 @@ pub fn up(
             }
             None => {
                 // The machine exists and carries its grace expiry, so nothing
-                // is leaked whatever happens next.
+                // is leaked whatever happens next. It is NOT a session,
+                // though, and the exit status says so below.
+                not_ready.push(name.clone());
                 say!(
                     "{name}: created, but nothing answered on it within {}. \
                      It is tagged to expire; `reaper list` will show it, and \
@@ -464,6 +467,33 @@ pub fn up(
                 );
             }
         }
+    }
+
+    // A SESSION THAT NEVER ANSWERED IS NOT AN `up` THAT SUCCEEDED.
+    //
+    // Reported by plumb from the field: seven BoneMesh agents ran `reaper up`
+    // against a loaded node, the guests never came ready, and `up` EXITED 0.
+    // Anything of the shape `reaper up && reaper test` then runs its suite
+    // against a session with no address, and the first real error comes from
+    // whatever tries to reach it -- which reads as a broken tenant rather than
+    // a machine that never booted.
+    //
+    // The machine is still kept and still tagged, which is a separate decision
+    // and the right one: it carries its expiry, `list` shows it, `down`
+    // removes it, and destroying it here would throw away the one machine
+    // somebody might want to look at. What changes is only the STATUS, because
+    // that is the part a script reads. `up` is resumable, so a partial run
+    // keeps what it made and says what it did not.
+    if !not_ready.is_empty() {
+        return Err(format!(
+            "{} session(s) were created but never answered: {}. The machine(s) \
+             exist and are tagged to expire -- `reaper list` shows them and \
+             `reaper down` removes them -- but nothing is usable on them yet, \
+             so this is not a session you can run against",
+            not_ready.len(),
+            not_ready.join(", ")
+        )
+        .into());
     }
 
     Ok(())

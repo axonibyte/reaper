@@ -1162,7 +1162,16 @@ fn up_waits_for_a_machine_that_answers_not_merely_one_with_an_address() {
     h.ok(&["down"]);
 }
 
-/// And a machine that never answers is reported, not destroyed.
+/// And a machine that never answers is reported, not destroyed -- and `up`
+/// says so with its STATUS as well as its words.
+///
+/// This arm used to exit 0. plumb reported the cost from the field: seven
+/// agents ran `reaper up` against a loaded node, the guests never came ready,
+/// and the command reported success, so anything shaped like
+/// `reaper up && reaper test` ran its suite against a session with no address.
+/// The machine being kept and tagged is a separate decision and is unchanged
+/// below; what this test now also pins is that the exit status is a failure,
+/// because that is the part a script reads.
 #[test]
 fn a_machine_that_never_answers_is_left_tagged_rather_than_torn_down() {
     let h = Harness::new("never-answers");
@@ -1176,8 +1185,15 @@ fn a_machine_that_never_answers_is_left_tagged_rather_than_torn_down() {
         None,
     );
 
-    let out = h.ok(&["up"]);
-    assert!(out.contains("nothing answered"), "{out}");
+    let err = h.fails(&["up"]);
+    assert!(
+        err.contains("never answered"),
+        "the status must fail and the reason must say why: {err}"
+    );
+    assert!(
+        err.contains("reaper down"),
+        "and name the way out, since the machine is deliberately kept: {err}"
+    );
     // Nothing is leaked: it exists, it carries an expiry, and `down` can find
     // it. Destroying it here would throw away the one machine somebody might
     // want to look at.
