@@ -2344,10 +2344,14 @@ fn an_up_nobody_answers_leaves_an_inspectable_tagged_session() {
     // The agent never comes up, so no address is ever reported and the wait
     // can only time out.
     h.hypervisor.with_state(|s| s.agent_unavailable = true);
-    let out = h.ok(&["up"]);
+    // THE STATUS FAILS AND THE MACHINE STAYS. Both halves matter and they used
+    // to disagree: the words said nothing answered and the exit code said
+    // success, so `up && test` ran a suite against a session with no address
+    // (plumb, reaper-pool/136).
+    let err = h.fails(&["up"]);
     assert!(
-        out.contains("nothing answered"),
-        "say what happened and what to do: {out}"
+        err.contains("never answered"),
+        "say what happened and what to do: {err}"
     );
     assert_eq!(
         h.machines().len(),
