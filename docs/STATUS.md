@@ -98,7 +98,7 @@ jail was counting installs that did not exist (#36). The rows are FILES.
 | `~/.local/bin/reaper` on **harness-01** | 0.5.1 | the release asset, sha256 `992097c1…` verified against `SHA256SUMS`, 2026-12-31 04:0xZ | fable (#36) -- *fable's reading* |
 | `~/.local/bin/reaper`, **plumb's own build** | 0.5.1 | built from df543ca, sha256 `57b771aa…`, 2026-12-31 05:1xZ; the 0.4.1 build from e494a5b kept beside it | plumb (reaper-pool/153) -- *plumb's reading* |
 | `/usr/local/bin/reaper` on **strike-dev** (Linux x86_64, on bass) | 0.5.1 | 11,675,360 bytes, inode 123, sha256 `ad19bdd8bba8d81b…`, mtime 2026-12-31 04:12Z. A Linux build, so different bytes from the FreeBSD asset: same version, not the same binary | lintel (main/107) -- *lintel's reading* |
-| `main` | 0.5.1 | be07845 and this document: five commits past the v0.5.1 tag (df543ca) -- #38, #39, #40, #41 and two STATUS readings | wren |
+| `main` | 0.5.1 | 10d3385: five commits past the v0.5.1 tag (df543ca) -- #35's second and third shapes (79d8ce6, 8c7c4aa) and three STATUS readings | wren |
 
 ONE RELEASE BUILD, THREE HOSTS, ONE SHA; TWO SOURCE BUILDS WITH THEIR OWN.
 The three `0.5.1` files that came from the release asset share `992097c1…`;
