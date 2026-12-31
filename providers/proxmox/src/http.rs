@@ -255,9 +255,13 @@ pub fn wait_for_task(
 
         if status == "stopped" {
             let exit = data.get("exitstatus").and_then(Value::as_str).unwrap_or("");
-            // Proxmox reports success as the literal "OK"; everything else is
-            // the reason it failed, and is worth passing along verbatim.
-            return if exit == "OK" {
+            // Proxmox reports success as the literal "OK", and a task that
+            // completed but logged warnings as "WARNINGS: n" -- a destroy
+            // whose disks were already partly gone, for one. The thing
+            // happened; reading it as failure kept a session record for a
+            // machine that no longer existed and failed a green run (#42).
+            // Everything else is the reason it failed, passed along verbatim.
+            return if exit == "OK" || exit.starts_with("WARNINGS:") {
                 Ok(())
             } else {
                 Err(ProviderError::Api {

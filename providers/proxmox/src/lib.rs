@@ -612,15 +612,12 @@ impl Provider for Proxmox {
                 ))
             })?;
 
-        // Pure-configuration refusals come before anything exists. This one
-        // used to run after the clone, and the error return leaked an
-        // untagged machine -- the one state nothing ever collects.
-        if req.data_disk_gb.is_some() && self.config.data_storage.is_none() {
-            return Err(ProviderError::Config(
-                "a session disk was requested but [proxmox].data_storage is not set, so there is nowhere to put it"
-                    .into(),
-            ));
-        }
+        // NO `data_storage` GATE HERE. The session disk is made on the chosen
+        // pair's storage (below), so a site that names its placement and no
+        // `data_storage` has somewhere to put it: the gate that refused such a
+        // site was demanding a value the disk never used, and on a pool whose
+        // nodes name their storages differently no single value is right
+        // everywhere (#34).
 
         // WHERE, BEFORE ANYTHING EXISTS. The chooser resolves the configured
         // pool against what the cluster offers, drops every pair that cannot
@@ -1327,6 +1324,7 @@ impl Provider for Proxmox {
         // it does with an empty one.
         let mut pool_nodes: std::collections::BTreeSet<String> = Default::default();
         let mut offered: Vec<crate::placement::Pair> = Vec::new();
+        let mut pool_pairs: Vec<crate::placement::Pair> = Vec::new();
         match self.client.get("/cluster/resources?type=storage") {
             Err(e) => push(
                 "placement",
@@ -1359,9 +1357,11 @@ impl Provider for Proxmox {
                                 },
                             ),
                             Ok(pool) => {
-                                // Stage 4 prices every node in it, so it has
+                                // Stage 4 prices every node in it, and every
+                                // pair's storage on its own node, so both have
                                 // to outlive this arm.
                                 pool_nodes = pool.iter().map(|p| p.node.clone()).collect();
+                                pool_pairs = pool.to_vec();
                                 offered = found.pairs.clone();
                                 push(
                                     "placement",
@@ -1417,12 +1417,19 @@ impl Provider for Proxmox {
             }
         }
 
-        // Stage 4: the storages those templates and the data disk live on.
-        if let Some(ds) = self.config.data_storage.as_ref() {
-            storages.entry(ds.clone()).or_default();
-        } else {
-            push("storage", Health::Fail,
-                "data_storage is not set, and every session asks for a data disk -- up would refuse each one".to_string());
+        // Stage 4: the storages those templates and the session disk live on.
+        // The session disk is made on the chosen pair's storage, so the pool's
+        // pairs are what to price, each on its own node (#34). `data_storage`
+        // is the default pair's storage for a site that names no placement,
+        // and the resolved pool already carries that pair; it is priced here
+        // by name only when the pool could not be resolved at all, and it is
+        // not a gate -- this stage used to Fail on its absence while `up` put
+        // every disk on the pair, and pricing it on every pool node warned
+        // that the other node "does not offer" a storage it was never meant to.
+        if pool_pairs.is_empty() {
+            if let Some(ds) = self.config.data_storage.as_ref() {
+                storages.entry(ds.clone()).or_default();
+            }
         }
         let floor = u64::from(self.config.min_free_gb) * GIB;
 
@@ -1443,8 +1450,19 @@ impl Provider for Proxmox {
         } else {
             pool_nodes.iter().cloned().collect()
         };
-        for (storage, template_need) in storages {
+        let mut to_price: std::collections::BTreeSet<(String, String)> = Default::default();
+        for storage in storages.keys() {
             for node in &priced {
+                to_price.insert((node.clone(), storage.clone()));
+            }
+        }
+        for pair in &pool_pairs {
+            to_price.insert((pair.node.clone(), pair.storage.clone()));
+        }
+        for (node, storage) in to_price {
+            let template_need = storages.get(&storage).copied().unwrap_or(0);
+            let node = &node;
+            {
                 // A node that does not offer this storage has no figure to
                 // give, and that is reported as what it is and nothing more.
                 //

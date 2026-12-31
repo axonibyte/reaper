@@ -43,9 +43,10 @@ pub struct Config {
     pub pool: String,
     pub ids: IdRange,
     pub token_file: PathBuf,
-    /// Storage for the blank disk attached to each session. `None` means this
-    /// provider cannot attach one, which is only workable if the templates
-    /// carry their own.
+    /// The default pair's storage when no `placement` is written: sessions go
+    /// to the pair of `node` and this. The session disk is made on whichever
+    /// pair is chosen, so this is not where the disk goes and gates nothing
+    /// (#34); `None` with a `placement` is a complete configuration.
     pub data_storage: Option<String>,
     /// Where that disk hangs. The templates boot from `virtio0`, so the data
     /// disk goes on the next VirtIO slot unless a site says otherwise.

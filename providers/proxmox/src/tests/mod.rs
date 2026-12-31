@@ -1058,10 +1058,16 @@ fn a_template_that_carries_its_own_disk_gets_no_second_one() {
 }
 
 #[test]
-fn asking_for_a_disk_with_nowhere_to_put_it_is_refused_clearly() {
+fn a_disk_with_no_data_storage_goes_on_the_chosen_pairs_storage() {
+    // This test used to assert a refusal: "a session disk was requested but
+    // data_storage is not set, so there is nowhere to put it". There was
+    // always somewhere -- the disk is made on the pair the chooser picked,
+    // beside the clone it serves -- and the gate demanded a value the disk
+    // never used (#34). Under a node selector and no data_storage the disk
+    // lands on whichever of the node's storages the clone went to.
     let pve = pve_with_template();
     let mut config = Config {
-        placement: vec![crate::placement::Selector::Node("pve".into())],
+        placement: vec![crate::placement::Selector::Node(NODE.into())],
         api: pve.url(),
         node: NODE.to_string(),
         pool: POOL.to_string(),
@@ -1079,8 +1085,18 @@ fn asking_for_a_disk_with_nowhere_to_put_it_is_refused_clearly() {
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).unwrap();
     p.set_poll_interval(Duration::from_millis(5));
 
-    let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
-    assert!(e.to_string().contains("data_storage"), "{e}");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("a node selector names every storage the node offers, so the disk has a place");
+    let boot = pve
+        .boot_storage(m.as_str())
+        .expect("the clone was told its storage");
+    let disks = pve.attached_disks(m.as_str());
+    let spec = disks.get("virtio1").map(String::as_str).unwrap_or_default();
+    assert!(
+        spec.starts_with(&format!("{boot}:64")),
+        "the session disk sits beside the clone on {boot}: {spec:?}"
+    );
 }
 
 #[test]
@@ -1511,13 +1527,15 @@ fn disk_specs_are_read_the_way_proxmox_writes_them() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn refusing_a_disk_with_nowhere_to_put_it_creates_nothing() {
-    // The data_storage check used to run *after* the clone, and the error
-    // return leaked an untagged machine -- the one state nothing collects.
-    // The refusal is pure configuration, so it must precede every request
-    // that makes anything.
+fn a_refusal_before_the_clone_creates_nothing() {
+    // A pure-configuration refusal must precede every request that makes
+    // anything: a refusal that ran after the clone once leaked an untagged
+    // machine, the one state nothing collects. The refusal this test used
+    // to drive -- no data_storage -- no longer exists (#34; the disk follows
+    // the pair), so it drives one that does: a placement naming a node the
+    // cluster does not offer, refused by the resolver before any clone.
     let pve = pve_with_template();
-    let mut config = Config {
+    let config = Config {
         placement: vec![crate::placement::Selector::Node("pve".into())],
         api: pve.url(),
         node: NODE.to_string(),
@@ -1532,12 +1550,14 @@ fn refusing_a_disk_with_nowhere_to_put_it_creates_nothing() {
         sweep_within: Duration::from_secs(900),
         request_timeout: Duration::from_secs(5),
     };
-    config.data_storage = None;
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).unwrap();
     p.set_poll_interval(Duration::from_millis(5));
 
     let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
-    assert!(e.to_string().contains("data_storage"), "{e}");
+    assert!(
+        e.to_string().contains("pve"),
+        "the refusal names the node: {e}"
+    );
     assert!(
         pve.session_machines().is_empty(),
         "a refused create must leave nothing: {:?}",
@@ -2954,5 +2974,142 @@ fn a_collision_releases_the_claim_before_the_next_identifier_is_claimed() {
         *w.released.borrow(),
         vec!["9001".to_string()],
         "the collided identifier is released, and only that one"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #34: `data_storage` was demanded by create and doctor, and then ignored --
+// the session disk is made on the chosen pair's storage. On a pool whose
+// nodes name their storages differently no single value is right everywhere,
+// so the gate made the operator write a wrong value to pass a check that
+// protected nothing.
+// ---------------------------------------------------------------------------
+
+fn provider_without_data_storage(pve: &MockPve) -> Proxmox {
+    let config = Config {
+        api: pve.url(),
+        node: NODE.to_string(),
+        placement: vec![crate::placement::Selector::Pair(crate::placement::Pair {
+            node: NODE.to_string(),
+            storage: "some-storage".to_string(),
+        })],
+        pool: POOL.to_string(),
+        ids: IdRange::new(9000, 9099).unwrap(),
+        token_file: "/dev/null".into(),
+        data_storage: None,
+        data_bus: "virtio1".to_string(),
+        min_free_gb: 10,
+        tls: Tls::Insecure,
+        task_timeout: Duration::from_secs(2),
+        sweep_within: Duration::from_secs(900),
+        request_timeout: Duration::from_secs(5),
+    };
+    let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
+    p.set_poll_interval(Duration::from_millis(5));
+    p
+}
+
+/// THE DISK FOLLOWS THE PAIR, SO NOTHING IS "NOWHERE". A site that names its
+/// placement and no `data_storage` gets its session disk on the pair's
+/// storage, which is where it always went.
+#[test]
+fn a_session_disk_needs_no_data_storage_when_the_pair_names_its_storage() {
+    let pve = pve_with_template();
+    let p = provider_without_data_storage(&pve);
+    let m = p
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
+        .expect("the pair's storage is where the disk goes; data_storage decides nothing here");
+    let disks = pve.attached_disks(m.as_str());
+    let spec = disks.get("virtio1").map(String::as_str).unwrap_or_default();
+    assert!(
+        spec.starts_with("some-storage:64"),
+        "the session disk lands on the pair's storage: {spec:?}"
+    );
+}
+
+/// DOCTOR PRICES THE POOL'S PAIRS, NOT A VALUE THE DISK NEVER USED. No Fail
+/// for a missing `data_storage`; the pair's storage is priced by name.
+#[test]
+fn doctor_prices_the_pairs_storage_and_does_not_fail_on_a_missing_data_storage() {
+    let pve = pve_with_template();
+    let p = provider_without_data_storage(&pve);
+    let f = p.diagnose(&[RegisteredGuest {
+        name: "a-guest".into(),
+        template: "9000".into(),
+    }]);
+    assert_eq!(health_count(&f, Health::Fail), 0, "{f:?}");
+    let storage = find(&f, "storage");
+    assert!(
+        storage
+            .iter()
+            .any(|x| x.health == Health::Ok && x.detail.contains("some-storage on somenode")),
+        "the pair's storage is priced on its node: {f:?}"
+    );
+    assert!(
+        !storage
+            .iter()
+            .any(|x| x.detail.contains("data_storage is not set")),
+        "{f:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #42: Proxmox ends a task that completed with warnings as "WARNINGS: n".
+// `wait` read anything but "OK" as failure, so a destroy that worked was
+// reported as failed, the record was kept for a machine that was gone, and a
+// green run exited 1 (machine 9005 on mass, 2026-12-31).
+// ---------------------------------------------------------------------------
+
+/// A TASK THAT ENDS "WARNINGS: n" FINISHED. The destroy succeeds, so the
+/// caller drops the record; the machine is gone on the hypervisor.
+#[test]
+fn a_destroy_whose_task_ends_with_warnings_succeeded() {
+    let pve = pve_with_template();
+    let p = provider_for(&pve);
+    let m = p
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
+        .expect("create");
+    let id: u32 = m.as_str().parse().expect("a numeric identifier");
+    pve.with_state(|s| s.next_task_fails = Some("WARNINGS: 1".into()));
+    p.destroy(&m)
+        .expect("a destroy whose task logged warnings is a destroy that happened");
+    assert!(
+        pve.vm(id).is_none(),
+        "the machine is gone from the hypervisor"
+    );
+}
+
+/// `data_storage` IS NOT A STORAGE EVERY POOL NODE MUST OFFER. On a pool whose
+/// nodes name their storages differently, pricing the default pair's storage
+/// on every node warned that the other node "does not offer" it (read live on
+/// matrix 2026-12-31, reaper-pool/168). The pairs are priced, each on its own
+/// node, and nothing is said about a storage on a node it was never meant for.
+#[test]
+fn doctor_does_not_price_data_storage_on_nodes_that_never_offered_it() {
+    let (_pve, config) = two_node_site();
+    let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
+    p.set_poll_interval(Duration::from_millis(5));
+    let f = p.diagnose(&[RegisteredGuest {
+        name: "a-guest".into(),
+        template: "9000".into(),
+    }]);
+    let storage = find(&f, "storage");
+    assert!(
+        !storage
+            .iter()
+            .any(|x| x.detail.contains("does not offer storage some-storage")),
+        "some-storage is bass's pair, not a demand on othernode: {f:?}"
+    );
+    assert!(
+        storage
+            .iter()
+            .any(|x| x.detail.contains("some-storage on somenode")),
+        "{f:?}"
+    );
+    assert!(
+        storage
+            .iter()
+            .any(|x| x.detail.contains("other-storage on othernode")),
+        "the other pair is priced on its own node: {f:?}"
     );
 }

@@ -58,7 +58,7 @@ pool       = "a/pool"
 id_range   = [9000, 9099]
 token_file = "~/.config/reaper/token"
 placement  = [{ node = "somenode" }]   # which (node, storage) pairs sessions may go on
-data_storage = "some-storage"  # where each session's blank pool disk is made
+data_storage = "some-storage"  # with no placement: the pair node+data_storage is where sessions go
 min_free_gb  = 10              # room to leave on a storage after a session takes its share
 task_timeout = "10m"           # how long to wait on a clone or a destroy
 sweep_within = "15m"           # doctor: how long past expiry before the sweeper is presumed absent
