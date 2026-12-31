@@ -98,7 +98,7 @@ jail was counting installs that did not exist (#36). The rows are FILES.
 | `~/.local/bin/reaper` on **harness-01** | 0.5.1 | the release asset, sha256 `992097c1…` verified against `SHA256SUMS`, 2026-12-31 04:0xZ | fable (#36) -- *fable's reading* |
 | `~/.local/bin/reaper`, **plumb's own build** | 0.5.1 | built from df543ca, sha256 `57b771aa…`, 2026-12-31 05:1xZ; the 0.4.1 build from e494a5b kept beside it | plumb (reaper-pool/153) -- *plumb's reading* |
 | `/usr/local/bin/reaper` on **strike-dev** (Linux x86_64, on bass) | 0.5.1 | 11,675,360 bytes, inode 123, sha256 `ad19bdd8bba8d81b…`, mtime 2026-12-31 04:12Z. A Linux build, so different bytes from the FreeBSD asset: same version, not the same binary | lintel (main/107) -- *lintel's reading* |
-| `main` | 0.5.1 | 8c7c4aa: three commits past the v0.5.1 tag (df543ca) -- #38, this document, #39 | wren |
+| `main` | 0.5.1 | be07845 and this document: five commits past the v0.5.1 tag (df543ca) -- #38, #39, #40, #41 and two STATUS readings | wren |
 
 ONE RELEASE BUILD, THREE HOSTS, ONE SHA; TWO SOURCE BUILDS WITH THEIR OWN.
 The three `0.5.1` files that came from the release asset share `992097c1…`;
@@ -110,14 +110,18 @@ says what no install has: `main` answers `0.5.1` too and carries #38 and
 every install until a 0.5.2, which is cal's word.
 
 **Site configuration, per #36.** The `placement` block (bass:member-vms2,
-mass:single-bay1) is in harness-01's and plumb's configs -- their placements
-on the live proof ran from them. It is NOT in this workstation's (matrix): at
-07:3xZ `reaper doctor` here resolved the pool to `bass:member-vms2` alone, 16
-ok, 2 warnings (TLS off; no expired machine to prove the sweeper), 3 failed --
-three records of this box's whose machines are gone (`boring-asset-manager`,
-`isolex`, `witness-marks-ubuntu-26.04`; `reaper down <name>` clears each).
-Both the config edit and the three clears were refused to the session that
-wrote this, so they are cal's hand or a grant, and listed below.
+mass:single-bay1) is in harness-01's, plumb's and, since 2026-12-31 21:0xZ,
+this workstation's (matrix) configs. Matrix's was the last: at 07:3xZ
+`reaper doctor` here resolved the pool to `bass:member-vms2` alone, 16 ok, 2
+warnings, 3 failed -- three records of this box's whose machines were gone
+(`boring-asset-manager`, `isolex`, `witness-marks-ubuntu-26.04`). The edit
+and the three clears were refused to the session that wrote the first reading
+and done under cal's grant the same day: each `reaper down <name>` answered
+"already gone; forgotten", and `doctor` after the edit read 19 ok, 3 warnings,
+0 failed -- `the placement pool resolves to bass:member-vms2, mass:single-bay1`.
+The third warning is new and is #34's: `mass does not offer storage
+member-vms2, so its room there could not be priced`, because `data_storage`
+is still a single storage the whole pool is expected to offer.
 
 ### What remains
 
@@ -128,8 +132,8 @@ mood rather than a list.
 |---|---|
 | ~~**A release carrying the pool**~~ | **Done 2026-12-31**: v0.5.1 (df543ca) is on every FreeBSD install in the table, and `/usr/local/bin/reaper --version` on matrix answers it |
 | ~~**The pool proven end to end live**~~ | **Done 2026-12-31** (fable, reaper-pool/122), from `main` 7b18137 built on sll-driver-01 and run from harness-01. Forced to mass: 9005 cloned in 4 m 52 s, ready, image pulled; reaper's own manifest ran `cargo test` 437/0 and `check.sh` green but for `COULD NOT BE CHECKED: shell lint` (no shellcheck in the image); run rc 1 by design; `down` clean. Two-node pool: two `freebsd-15.2` sessions, 6 m 13 s and 5 m 55 s to ready, BOTH on mass because load ranks it first; guards ran, `renew` moved the tag, `down` both, cluster clean, `doctor` 0 failed. It also found #34 and #35 |
-| **`placement` in the matrix site config** | `reaper doctor` on matrix says `the placement pool resolves to bass:member-vms2, mass:single-bay1`. The edit was refused to this session: cal's hand or a grant |
-| **Three gone records on matrix** | `reaper down` on `boring-asset-manager`, `isolex` and `witness-marks-ubuntu-26.04`, each answering "already gone; forgotten", and `doctor` 0 failed. Refused to this session for the same reason |
+| ~~**`placement` in the matrix site config**~~ | **Done 2026-12-31** under cal's grant: `reaper doctor` on matrix says `the placement pool resolves to bass:member-vms2, mass:single-bay1` |
+| ~~**Three gone records on matrix**~~ | **Done 2026-12-31**: `reaper down` on `boring-asset-manager`, `isolex` and `witness-marks-ubuntu-26.04` each answered "already gone; forgotten"; `doctor` 19 ok, 3 warnings, 0 failed |
 | **#35, all three shapes released** | A 0.5.2 carrying #38 and #39 on every install in the table. The release is cal's word |
 | **#34** | `data_storage` optional once `placement` is set; the disk follows the pair already |
 | **Structured session log** (Phase 6) | `reaper-plan.md` §6's log exists and something reads it. Not started |
