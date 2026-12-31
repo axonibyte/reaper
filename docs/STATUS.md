@@ -4,7 +4,7 @@ Where the work actually stands. When this document disagrees with any other,
 trust this one -- the rest describe intended shapes, this describes the shape
 that exists.
 
-Last updated: 2026-12-30, against `main` at 91e53eb. The ref is named because
+Last updated: 2026-12-31, against `main` at 79d8ce6. The ref is named because
 HEAD is somebody else's variable in a shared tree: what follows was read at
 that commit and nothing here was carried over from an earlier reading.
 
@@ -49,47 +49,74 @@ template is resolved per node because a cluster holds a separate copy on each.
 | #27 | `create` places on the pool and addresses the session where it landed; the record says where | Merged |
 | #28 | Poll a task on the node that ran it (plumb) | Merged |
 | #29 | An unreadable poll destroys nothing, and leaves a record `down` can finish | Merged |
-| #30 | `doctor` prices every node a session could land on | **Open**, CI green, held for review |
+| #30 | `doctor` prices every node a session could land on | Merged (15fdcf8) |
+| #31, #33 | This document's deployed table: a version needs a host, a date and a sha, and each row says whose reading it is | Merged |
+| #32 | The sync line says what it moved, not merely that it ran | Merged; released as v0.4.2 |
+| #37 | An `up` whose machine never answered fails, and keeps the machine tagged | Merged; released as **v0.5.1** (df543ca) |
+| #38 | Protection cleared alone and first, and in `destroy` -- issue #35, second shape (machine 9005) | Merged (79d8ce6), **not yet released** |
+| #39 | The session record written BEFORE the clone, so a CLI that dies inside one leaves a way back -- issue #35, third shape | **Open**, CI green at 2982864, held under the staffing line |
 
-Three of those came out of running it rather than writing it. #24 is machine
+Issues open against the series: #34 (`data_storage` is demanded although the
+disk follows the pair), #35 (the killed-CLI orphan; two of its three shapes
+are on `main`, one awaits #39 and all three await a release), #36 (the
+rollout checklist, whose rows are the table below).
+
+Three releases were cut on 2026-12-30/31: v0.4.2 (78fdc58, the sync line),
+v0.5.0 (96ad7b5, parked: installed nowhere but briefly on harness-01) and
+v0.5.1 (df543ca, the one every install carries). `main` was rewritten twice
+on cal's order on 2026-12-31 -- every commit now reads Caleb L. Power -- and
+the v0.5.1 tree is byte-identical (29033aa) to the one CI passed and the
+release was built from, so the installs made from the asset stayed valid.
+
+Four of those came out of running it rather than writing it. #24 is machine
 9012, where a disk allocation failed in the same atomic write as the expiry
 tag and left a machine nothing would collect. #28 is a clone placed on one
 node and polled on another, which PVE answers `400 no such task` -- a reply
 reaper read as "the task failed" and acted on by destroying. #29 is the rest
 of that: the destroy removed a machine whose state had never been read, and
 the identifier of a clone whose outcome was unknown was being dropped on the
-floor.
+floor. #38 and #39 are machine 9005: a CLI killed during the pool's live proof
+left a machine untagged (the tag is written after the clone), protected
+(inherited from the template) and unrecorded (the record was written after
+the create returned) -- unreachable three ways at once, and removed as root.
 
 ### What is deployed where
 
-Measured 2026-12-30 on this workstation.
+Measured 2026-12-31 07:31Z on matrix, from the host and from both jail paths;
+every other row is somebody else's reading and says so.
 
-A VERSION NEEDS A HOST, A DATE AND A SHA. Each of the three was supplied by
-somebody correcting somebody else on 2026-12-30, and the table below is what
-survived: `/usr/local/bin` is PER-JAIL on this cluster, so naming the path
-without the box names nothing. Two readings that looked like a contradiction
--- 0.4.1 and 0.3.1 -- were correct readings of different binaries.
+A VERSION NEEDS A HOST, A DATE AND A SHA, AND A FILE NEEDS AN INODE AND A
+MOUNT. Both hosts nullfs-mount the host's `/usr` read-only into every jail, so
+`/usr/local/bin/reaper` in a jail is the host's file, not a copy: size and
+mtime cannot tell one shared file from four, and a checklist with a row per
+jail was counting installs that did not exist (#36). The rows are FILES.
 
-| where | reports | identity |
-|---|---|---|
-| `/usr/local/bin/reaper` on **matrix** (host) | 0.4.1 | 12,034,624 bytes, sha256 `1090b5d8…`, mtime 2026-11-03 12:12 |
-| `/usr/local/bin/reaper` in **plumb's jail** | 0.3.1 | 11,650,048 bytes, mtime 2026-10-27 06:11 — *plumb's reading* |
-| `~/.local/bin/reaper`, **plumb's own build** | 0.4.1 | 12,221,208 bytes, sha256 `06f45ea9…`, built from e494a5b, 2026-12-29 16:40 — *plumb's reading* |
-| `main` | 0.4.1 | 91e53eb: **ten merges and 26 commits past** the v0.4.1 tag (638c5e0, 2026-11-03) |
+| file | reports | identity | read by |
+|---|---|---|---|
+| `/usr/local/bin/reaper` on **matrix** -- one file, mounted as `/usr` read-only into the **quill** and **ibis** jails (`mount -t nullfs`: `/usr on /data/coop/jails/<jail>/usr (nullfs, local, read-only)`) | 0.5.1 | 12,259,040 bytes, sha256 `992097c1ebc7ae7f…` = the release asset `reaper-0.5.1-x86_64-unknown-freebsd` as `SHA256SUMS` lists it, mtime 2026-12-31 04:06:04Z, inode 1051092 at all three paths | wren, from the host and both jails; installed by cal |
+| `/usr/local/bin/reaper` on **sll-driver-01** -- one file, shared the same way by the **ratchet**, **rook** and **plumb** jails | 0.5.1 | 12,259,040 bytes, sha256 `992097c1ebc7ae7f…`, inode 2047678, mtime 2026-12-31 04:06Z | plumb from their jail (main/106), ratchet (main/79) and rook (main/80) from theirs; installed by cal -- *their readings* |
+| `~/.local/bin/reaper` on **harness-01** | 0.5.1 | the release asset, sha256 `992097c1…` verified against `SHA256SUMS`, 2026-12-31 04:0xZ | fable (#36) -- *fable's reading* |
+| `~/.local/bin/reaper`, **plumb's own build** | 0.5.1 | built from df543ca, sha256 `57b771aa…`, 2026-12-31 05:1xZ; the 0.4.1 build from e494a5b kept beside it | plumb (reaper-pool/153) -- *plumb's reading* |
+| `/usr/local/bin/reaper` on **strike-dev** (Linux x86_64, on bass) | **0.3.1** | 11,123,696 bytes, inode 123, 2026-10-27 10:12. No FreeBSD asset applies; `cargo build --locked` from the tag, and root there is cal's | lintel (main/143) -- *lintel's reading*; **not upgraded** |
+| `main` | 0.5.1 | 79d8ce6: one commit past the v0.5.1 tag (df543ca), and that commit is #38 | wren |
 
-The last two rows are plumb's measurements and are marked as such: those
-binaries are in a jail this host cannot see, so repeating them here without
-the attribution would turn somebody else's reading into this document's own.
-Rows one and four were read from the files on matrix.
+ONE RELEASE BUILD, THREE HOSTS, ONE SHA. The three `0.5.1` files that came
+from the release asset share `992097c1…`; plumb's is a source build of the
+same commit and has its own. Where the previous reading of this table had
+four programs answering one version string, the sha column now separates
+every row -- and it also says what no install has: `main` answers `0.5.1`
+too and carries #38, which no binary in the table does. The 9005 shape can
+still occur on every install until a 0.5.2, which is cal's word.
 
-THE VERSION STRING NAMES FOUR PROGRAMS AND SEPARATES NONE OF THEM. Nothing
-has been released since v0.4.1, so every build from that tag onward -- the
-whole pool series included -- answers `0.4.1`; three of the four rows above
-do, and one of those three cannot place a session on a pool. Only the date
-and the sha tell them apart.
-
-**Neither installed binary can place a session on a pool.** The matrix one
-predates the series by eight weeks and plumb's jail is older still.
+**Site configuration, per #36.** The `placement` block (bass:member-vms2,
+mass:single-bay1) is in harness-01's and plumb's configs -- their placements
+on the live proof ran from them. It is NOT in this workstation's (matrix): at
+07:3xZ `reaper doctor` here resolved the pool to `bass:member-vms2` alone, 16
+ok, 2 warnings (TLS off; no expired machine to prove the sweeper), 3 failed --
+three records of this box's whose machines are gone (`boring-asset-manager`,
+`isolex`, `witness-marks-ubuntu-26.04`; `reaper down <name>` clears each).
+Both the config edit and the three clears were refused to the session that
+wrote this, so they are cal's hand or a grant, and listed below.
 
 ### What remains
 
@@ -98,9 +125,13 @@ mood rather than a list.
 
 | What | Done when |
 |---|---|
-| **A release carrying the pool** | A release commit and tag exist past 91e53eb, and `/usr/local/bin/reaper --version` reports it. Until then the deployed binary and this document describe different programs |
-| **The pool proven end to end live** | An `up` places a session on a node that is *not* the configured one, it becomes ready, `down` removes it, and the numbers are recorded here the way Phase 3's were. Parts of this have happened -- #28 and #29 are both live findings -- but no whole cycle has been recorded |
-| **`doctor` #30** | Reviewed and merged |
+| ~~**A release carrying the pool**~~ | **Done 2026-12-31**: v0.5.1 (df543ca) is on every FreeBSD install in the table, and `/usr/local/bin/reaper --version` on matrix answers it |
+| ~~**The pool proven end to end live**~~ | **Done 2026-12-31** (fable, reaper-pool/122), from `main` 7b18137 built on sll-driver-01 and run from harness-01. Forced to mass: 9005 cloned in 4 m 52 s, ready, image pulled; reaper's own manifest ran `cargo test` 437/0 and `check.sh` green but for `COULD NOT BE CHECKED: shell lint` (no shellcheck in the image); run rc 1 by design; `down` clean. Two-node pool: two `freebsd-15.2` sessions, 6 m 13 s and 5 m 55 s to ready, BOTH on mass because load ranks it first; guards ran, `renew` moved the tag, `down` both, cluster clean, `doctor` 0 failed. It also found #34 and #35 |
+| **strike-dev to 0.5.1** | The Linux install on bass answers 0.5.1 from a `cargo build --locked` of the tag. Root is cal's |
+| **`placement` in the matrix site config** | `reaper doctor` on matrix says `the placement pool resolves to bass:member-vms2, mass:single-bay1`. The edit was refused to this session: cal's hand or a grant |
+| **Three gone records on matrix** | `reaper down` on `boring-asset-manager`, `isolex` and `witness-marks-ubuntu-26.04`, each answering "already gone; forgotten", and `doctor` 0 failed. Refused to this session for the same reason |
+| **#35, all three shapes released** | #39 merged, then a 0.5.2 carrying #38 and #39 on every install in the table. The release is cal's word |
+| **#34** | `data_storage` optional once `placement` is set; the disk follows the pair already |
 | **Structured session log** (Phase 6) | `reaper-plan.md` §6's log exists and something reads it. Not started |
 | **Third-tenant proof** (Phase 6) | A third tenant, unlike both reference tenants, runs its own suite through reaper. Not started |
 | **`auto` against a live forge** (Phase 7) | The verb watches a real repository and lands or refuses a real review request. The seam and both adapters are done; only the live run is missing |
