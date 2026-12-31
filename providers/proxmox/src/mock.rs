@@ -92,6 +92,15 @@ pub struct State {
     pub tasks_never_finish: bool,
     pub next_task_fails: Option<String>,
     pub reject_config_writes: bool,
+    /// Refuse only a config write that carries `tags`: the second post-clone
+    /// PUT fails while the protection clear before it lands. Machine 9005's
+    /// shape (#35) once the guards are split.
+    pub reject_tag_writes: bool,
+    /// Refuse every DELETE with a 500 of its own. The tests that need "a
+    /// destroy the hypervisor refuses" used PROTECTION as their lever; once
+    /// destroy clears protection itself that lever is gone, and the subject
+    /// those tests hold -- a refused destroy keeps the record -- needs one.
+    pub refuse_destroy: bool,
     pub unauthorized: bool,
     pub agent_interfaces: Option<Value>,
     pub agent_unavailable: bool,
@@ -203,6 +212,8 @@ impl MockPve {
         let state = Arc::new(Mutex::new(State {
             config_writes: Vec::new(),
             disk_allocation_fails: false,
+            reject_tag_writes: false,
+            refuse_destroy: false,
             storage_avail_bytes: 4 * 1024 * 1024 * 1024 * 1024,
             storage_avail_named: BTreeMap::new(),
             storage_avail_by_pair: BTreeMap::new(),
@@ -400,6 +411,16 @@ task_timeout = "5s"
             .expect("mock state")
             .storage_avail_named
             .insert(name.to_string(), bytes);
+    }
+
+    /// Refuse the config write that carries the expiry tag, and only that one.
+    pub fn reject_tag_writes(&self, yes: bool) {
+        self.with_state(|s| s.reject_tag_writes = yes);
+    }
+
+    /// Refuse every destroy, as a hypervisor that will not let go.
+    pub fn refuse_destroy(&self, yes: bool) {
+        self.with_state(|s| s.refuse_destroy = yes);
     }
 
     /// Answer the next N task-status polls with a 502.
@@ -837,6 +858,9 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             if s.reject_config_writes {
                 return (500, json!({"errors": "configuration write refused"}));
             }
+            if s.reject_tag_writes && body.contains("tags=") {
+                return (500, json!({"errors": "configuration write refused (tags)"}));
+            }
             let Some(key) = id.parse::<u32>().ok() else {
                 return (404, json!({"errors": "no such machine"}));
             };
@@ -944,6 +968,9 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             // Refuses what the real thing refuses. A stand-in that is kinder
             // than the API it stands in for tests only itself -- this one has
             // already hidden two bugs that live use found immediately.
+            if s.refuse_destroy {
+                return (500, json!({"errors": "destroy refused (stand-in)"}));
+            }
             if s.vms.get(&key).map(|v| v.protection).unwrap_or(false) {
                 return (500, json!({"errors": "protection mode enabled"}));
             }

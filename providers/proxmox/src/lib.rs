@@ -722,10 +722,40 @@ impl Provider for Proxmox {
         // rightly protected -- that is what stops a stray destroy taking the
         // thing every session is made from. But a protected session cannot be
         // destroyed by anything: not `down`, not the sweeper.
-        let mut settings = vec![
-            ("tags", tags::encode(req.expires_at)),
-            ("protection", "0".to_string()),
-        ];
+        // PROTECTION IS CLEARED ALONE, FIRST, IN A WRITE OF ITS OWN -- issue #35,
+        // second shape, machine 9005 on 2026-12-31. The guards used to ride in
+        // one PUT with the resources. When that PUT failed the machine was left
+        // untagged AND still protected, and the cleanup destroy below met
+        // "protection mode enabled" -- because the flag that blocks destroy is
+        // cleared by the very write that failed. `down` then met the same 500,
+        // and the sweeper cannot take an untagged machine. A human cleared it.
+        //
+        // Cleared on its own, the one write that can fail for want of
+        // resources no longer holds the one flag that makes failure
+        // unrecoverable. If THIS write fails, destroy will fail too and the
+        // error says so by name; it cannot fail for space.
+        if let Err(unprotect_failure) = self.client.put_form(
+            &format!("/nodes/{}/qemu/{id}/config", self.node_of(id)),
+            &[("protection", "0".to_string())],
+        ) {
+            let cleanup = self.destroy(&machine);
+            return Err(ProviderError::Api {
+                status: 0,
+                message: match cleanup {
+                    Ok(()) => format!(
+                        "machine {id} was created but its protection could not be \
+                         cleared ({unprotect_failure}); it has been destroyed"
+                    ),
+                    Err(also) => format!(
+                        "machine {id} was created, its protection could not be cleared \
+                         ({unprotect_failure}), and so it could not be destroyed either \
+                         ({also}). It is PROTECTED and carries no expiry: `qm set {id} \
+                         --protection 0` and destroy it by hand"
+                    ),
+                },
+            });
+        }
+        let mut settings = vec![("tags", tags::encode(req.expires_at))];
         if let Some(cores) = req.cores {
             settings.push(("cores", cores.to_string()));
         }
@@ -875,16 +905,48 @@ impl Provider for Proxmox {
             self.await_stopped(id)?;
         }
 
+        // CLEAR PROTECTION BEFORE DESTROYING, EVERY TIME. A machine that reached
+        // this call protected is one of three crash states #35 names (untagged
+        // and protected, tagged and protected, tagged and clear), and the
+        // first two were undestroyable by anything in this program until a
+        // human ran `qm set --protection 0`. Idempotent: clearing an
+        // already-clear flag is free, so this is not guarded by a read.
+        //
+        // BEST EFFORT, AND THE DELETE ARBITRATES. A hypervisor refusing config
+        // writes must not block the destroy of a machine that was never
+        // protected, so a failed clear is kept rather than returned: if the
+        // DELETE then fails too, both are named, and if it succeeds the refused
+        // clear changed nothing.
+        let unprotect = self.client.put_form(
+            &format!("/nodes/{}/qemu/{id}/config", self.node_of(id)),
+            &[("protection", "0".to_string())],
+        );
+
         // Same parameters the sweeper uses, deliberately. Disks named in the
         // configuration go either way, so this is not a leak being fixed --
         // but destroy-unreferenced-disks is what clears a disk left behind by
         // a create that failed between attaching one and recording it, and the
         // backstop and the thing it backs up should not disagree about what
         // destroying means.
-        let task = self.client.delete(&format!(
+        let task = match self.client.delete(&format!(
             "/nodes/{}/qemu/{id}?purge=1&destroy-unreferenced-disks=1",
             self.node_of(id)
-        ))?;
+        )) {
+            Ok(t) => t,
+            Err(e) => {
+                return Err(match unprotect {
+                    Err(u) => ProviderError::Api {
+                        status: 0,
+                        message: format!(
+                            "machine {id} could not be destroyed ({e}), and its protection \
+                             could not be cleared first either ({u}). If it is protected, \
+                             `qm set {id} --protection 0` and destroy it by hand"
+                        ),
+                    },
+                    Ok(_) => e,
+                })
+            }
+        };
         self.wait(&task)
     }
 

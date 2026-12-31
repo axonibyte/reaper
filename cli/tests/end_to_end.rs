@@ -2605,12 +2605,32 @@ fn up_refuses_a_record_whose_machine_the_pool_gave_away() {
     );
 }
 
+/// `down` FINISHES A PROTECTED MACHINE. plumb's 9005 (reaper-pool/154):
+/// `reaper down` met api 500 "protection mode enabled" and the sweeper could
+/// not take it either. destroy clears protection itself now, so `down` on
+/// any of #35's crash states removes the machine instead of stranding it.
+#[test]
+fn down_removes_a_machine_that_was_left_protected() {
+    let h = Harness::new("downprotected");
+    h.ok(&["up"]);
+    let m = h.hypervisor.machine_named("a-project").expect("machine");
+    h.hypervisor.protect(&m);
+    let said = h.ok(&["down"]);
+    assert!(said.contains("destroyed"), "{said}");
+    assert!(
+        h.hypervisor.machine_named("a-project").is_none(),
+        "a protected machine must not strand the session: {said}"
+    );
+}
+
 #[test]
 fn a_destroy_the_hypervisor_refuses_keeps_the_session_visible() {
     let h = Harness::new("downrefused");
     h.ok(&["up"]);
-    let m = h.hypervisor.machine_named("a-project").expect("machine");
-    h.hypervisor.protect(&m);
+    // The lever was `protect(&m)` until destroy learned to clear protection
+    // itself (#35); the SUBJECT -- a refused destroy keeps what it must -- is
+    // unchanged, so the refusal now comes from the hypervisor refusing outright.
+    h.hypervisor.refuse_destroy(true);
     let err = h.fails(&["down"]);
     assert!(err.contains("could not destroy"), "{err}");
     assert!(
@@ -2654,8 +2674,10 @@ fn a_failed_down_keeps_the_sessions_workstation_files() {
     let h = Harness::new("keepfiles");
     h.ok(&["up"]);
     h.ok(&["sync"]);
-    let m = h.hypervisor.machine_named("a-project").expect("machine");
-    h.hypervisor.protect(&m);
+    // The lever was `protect(&m)` until destroy learned to clear protection
+    // itself (#35); the SUBJECT -- a refused destroy keeps what it must -- is
+    // unchanged, so the refusal now comes from the hypervisor refusing outright.
+    h.hypervisor.refuse_destroy(true);
     h.fails(&["down"]);
     assert!(
         h.dir.join("rsh-a-project").exists(),

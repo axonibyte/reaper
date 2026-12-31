@@ -915,20 +915,124 @@ fn the_guards_are_written_first_and_the_disk_in_a_call_of_its_own() {
 
     // Writes only. Reading the template's configuration to price the session
     // is a /config request too, and it is not what this is counting.
+    //
+    // THREE WRITES SINCE #35, not two, and the order is still the property:
+    // protection cleared ALONE, then the tag (with the resources), then the
+    // disk. Protection travels first and alone because it is the flag that
+    // makes any later failure unrecoverable -- machine 9005 was left
+    // untagged AND protected when one combined write failed.
     let bodies = pve.config_bodies();
-    assert_eq!(bodies.len(), 2, "the guards, then the disk: {bodies:?}");
-    assert!(
-        bodies[0].contains("tags") && bodies[0].contains("protection"),
-        "the first write carries both guards: {bodies:?}"
+    assert_eq!(
+        bodies.len(),
+        3,
+        "protection, then the tag, then the disk: {bodies:?}"
     );
     assert!(
-        !(bodies[0].contains("virtio") || bodies[0].contains("scsi")),
+        bodies[0].contains("protection") && !bodies[0].contains("tags"),
+        "the first write clears protection and carries nothing else: {bodies:?}"
+    );
+    assert!(
+        bodies[1].contains("tags") && !bodies[1].contains("protection"),
+        "the second write carries the tag, not the protection flag: {bodies:?}"
+    );
+    assert!(
+        !(bodies[1].contains("virtio") || bodies[1].contains("scsi")),
         "the disk must not ride with the guards: {bodies:?}"
     );
     assert!(
-        bodies[1].contains("virtio") || bodies[1].contains("scsi"),
-        "the second write carries the disk: {bodies:?}"
+        bodies[2].contains("virtio") || bodies[2].contains("scsi"),
+        "the third write carries the disk: {bodies:?}"
     );
+}
+
+/// ISSUE #35, SECOND SHAPE: a create that passed the clone and never got its
+/// tag. Machine 9005, 2026-12-31 05:08Z. Under the old single PUT the tag and
+/// the protection clear failed together, so the cleanup destroy met
+/// "protection mode enabled", `down` met the same 500, and the sweeper could
+/// not take an untagged machine. A human cleared it.
+///
+/// Now the protection clear lands first and alone, so when the tag write
+/// fails the machine is UNPROTECTED and the cleanup destroy works.
+#[test]
+fn a_tag_write_that_fails_after_the_clone_leaves_no_protected_orphan() {
+    let pve = pve_with_template();
+    pve.protect("9000");
+    pve.reject_tag_writes(true);
+    let p = provider_for(&pve);
+    let e = p
+        .create(&request("a-session", 1_700_000_000))
+        .expect_err("the tag write is refused");
+    assert!(
+        e.to_string().contains("has been destroyed"),
+        "the cleanup must succeed now that protection was cleared first: {e}"
+    );
+    let leftovers: Vec<u32> =
+        pve.with_state(|s| s.vms.keys().copied().filter(|id| *id != 9000).collect());
+    assert!(
+        leftovers.is_empty(),
+        "a protected orphan was left behind: {leftovers:?}"
+    );
+    assert!(
+        pve.is_protected("9000"),
+        "and the template keeps its protection"
+    );
+}
+
+/// When even the protection clear is refused, the machine CANNOT be destroyed
+/// by this program, and the error says so by name rather than reporting a
+/// generic cleanup failure. That is the one crash state a human must undo.
+#[test]
+fn a_protection_clear_that_fails_names_the_hand_fix() {
+    let pve = pve_with_template();
+    pve.protect("9000");
+    pve.with_state(|s| s.reject_config_writes = true);
+    let p = provider_for(&pve);
+    let e = p
+        .create(&request("a-session", 1_700_000_000))
+        .expect_err("every config write is refused");
+    let text = e.to_string();
+    assert!(
+        text.contains("PROTECTED") && text.contains("--protection 0"),
+        "the operator has to be told the machine is protected and how to clear it: {text}"
+    );
+    assert!(
+        pve.machine_named("a-session").is_some(),
+        "and the machine is honestly still there, since nothing could destroy it"
+    );
+}
+
+/// `destroy` CLEARS PROTECTION BEFORE DELETING. The other half of #35: `down`
+/// on any of the three crash states -- untagged+protected, tagged+protected,
+/// tagged+clear -- must finish the job, so the clear happens in destroy itself
+/// and not only in create's happy path.
+#[test]
+fn destroy_clears_protection_before_it_deletes() {
+    let pve = pve_with_template();
+    let p = provider_for(&pve);
+    let m = p
+        .create(&request("a-session", 1_700_000_000))
+        .expect("create");
+    // The machine ends up protected after the fact -- as 9005 and 9006 were.
+    pve.protect(m.as_str());
+    assert!(pve.is_protected(m.as_str()));
+
+    let before = pve.calls().len();
+    p.destroy(&m)
+        .expect("a protected machine can be destroyed by this program now");
+    let after: Vec<(String, String)> = pve.calls().into_iter().skip(before).collect();
+    let clear = after
+        .iter()
+        .position(|(method, path)| method == "PUT" && path.contains("/config"))
+        .expect("protection is cleared");
+    let delete = after
+        .iter()
+        .position(|(method, _)| method == "DELETE")
+        .expect("and then the machine is deleted");
+    assert!(
+        clear < delete,
+        "the clear must precede the delete, or the delete meets the 500: {after:?}"
+    );
+    assert!(pve.machine_named("a-session").is_none(), "gone");
 }
 
 #[test]
@@ -1141,10 +1245,25 @@ fn the_guards_are_written_before_the_disk_is_attempted() {
     p.create(&req).expect("create");
 
     let bodies = pve.config_bodies();
+    // Three writes now, not two: protection alone, then the tag, then the
+    // disk. The protection clear is FIRST because it is the flag that makes a
+    // later failure unrecoverable (#35); the tag is second; the disk last.
+    let unprotect = bodies
+        .iter()
+        .position(|b| b.contains("protection"))
+        .expect("protection is cleared");
     let guards = bodies
         .iter()
-        .position(|b| b.contains("protection") && b.contains("tags"))
-        .expect("the guards are written");
+        .position(|b| b.contains("tags"))
+        .expect("the tag is written");
+    assert!(
+        unprotect < guards,
+        "protection must be cleared before the tag is written: {bodies:?}"
+    );
+    assert!(
+        !bodies[unprotect].contains("tags"),
+        "the protection clear must travel alone, so a tag failure cannot take it down: {bodies:?}"
+    );
     let disk = bodies
         .iter()
         .position(|b| b.contains("virtio") || b.contains("scsi") || b.contains("sata"))
