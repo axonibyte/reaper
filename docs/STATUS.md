@@ -53,13 +53,14 @@ template is resolved per node because a cluster holds a separate copy on each.
 | #31, #33 | This document's deployed table: a version needs a host, a date and a sha, and each row says whose reading it is | Merged |
 | #32 | The sync line says what it moved, not merely that it ran | Merged; released as v0.4.2 |
 | #37 | An `up` whose machine never answered fails, and keeps the machine tagged | Merged; released as **v0.5.1** (df543ca) |
-| #38 | Protection cleared alone and first, and in `destroy` -- issue #35, second shape (machine 9005) | Merged (79d8ce6), **not yet released** |
-| #39 | The session record written BEFORE the clone, so a CLI that dies inside one leaves a way back -- issue #35, third shape | Merged (8c7c4aa, rebased onto main and fast-forwarded by fable on its own green), **not yet released** |
+| #38 | Protection cleared alone and first, and in `destroy` -- issue #35, second shape (machine 9005) | Merged (79d8ce6); released as **v0.5.2** (d97145e) |
+| #39 | The session record written BEFORE the clone, so a CLI that dies inside one leaves a way back -- issue #35, third shape | Merged (8c7c4aa, rebased onto main and fast-forwarded by fable on its own green); released as **v0.5.2** |
+| #45 | `data_storage` is no gate: the disk follows the pair and `doctor` prices the pool's pairs each on its own node (#34); a task ending `WARNINGS: n` finished (#42); the 0.5.2 bump | Merged (d97145e, fast-forwarded on CI run 103); released as **v0.5.2**, CI run 105 built the assets |
 
-Issues open against the series: #34 (`data_storage` is demanded although the
-disk follows the pair), #35 (the killed-CLI orphan; all three shapes are on
-`main` as of 8c7c4aa and none is released, so every install can still make
-one), #36 (the rollout checklist, whose rows are the table below).
+Issues open against the series: #36 only (the rollout checklist, whose rows
+are the table below). #34, #35 and #42 closed 2026-12-31 with v0.5.2, which
+carries their fixes; an install still on 0.5.1 can still make the 9005 shape
+until it is moved.
 
 Three releases were cut on 2026-12-30/31: v0.4.2 (78fdc58, the sync line),
 v0.5.0 (96ad7b5, parked: installed nowhere but briefly on harness-01) and
@@ -94,11 +95,11 @@ jail was counting installs that did not exist (#36). The rows are FILES.
 | file | reports | identity | read by |
 |---|---|---|---|
 | `/usr/local/bin/reaper` on **matrix** -- one file, mounted as `/usr` read-only into the **quill** and **ibis** jails (`mount -t nullfs`: `/usr on /data/coop/jails/<jail>/usr (nullfs, local, read-only)`) | 0.5.1 | 12,259,040 bytes, sha256 `992097c1ebc7ae7f…` = the release asset `reaper-0.5.1-x86_64-unknown-freebsd` as `SHA256SUMS` lists it, mtime 2026-12-31 04:06:04Z, inode 1051092 at all three paths | wren, from the host and both jails; installed by cal |
-| `/usr/local/bin/reaper` on **sll-driver-01** -- one file, shared the same way by the **ratchet**, **rook** and **plumb** jails | 0.5.1 | 12,259,040 bytes, sha256 `992097c1ebc7ae7f…`, inode 2047678, mtime 2026-12-31 04:06Z | plumb from their jail (main/106), ratchet (main/79) and rook (main/80) from theirs; installed by cal -- *their readings* |
-| `~/.local/bin/reaper` on **harness-01** | 0.5.1 | the release asset, sha256 `992097c1…` verified against `SHA256SUMS`, 2026-12-31 04:0xZ | fable (#36) -- *fable's reading* |
+| `/usr/local/bin/reaper` on **sll-driver-01** -- one file, shared the same way by the **ratchet**, **rook** and **plumb** jails | **0.5.2** | 12,275,280 bytes, sha256 `9e5b804fb5c8e2a9…` = the release asset, inode 2512552, mtime 2026-12-31 21:58Z; each jail's `reaper --version` answers 0.5.2 (fable, 22:0xZ); the 0.5.1 file kept beside it as `reaper-reaper-0.5.1-2026-12-31` | plumb from their jail (main/106), ratchet (main/79) and rook (main/80) from theirs; installed by cal -- *their readings* |
+| `~/.local/bin/reaper` on **harness-01** | **0.5.2** | the release asset, sha256 `9e5b804f…` verified against `SHA256SUMS`, 12,275,280 bytes, 2026-12-31 22:0xZ | fable (#36) -- *fable's reading* |
 | `~/.local/bin/reaper`, **plumb's own build** | 0.5.1 | built from df543ca, sha256 `57b771aa…`, 2026-12-31 05:1xZ; the 0.4.1 build from e494a5b kept beside it | plumb (reaper-pool/153) -- *plumb's reading* |
 | `/usr/local/bin/reaper` on **strike-dev** (Linux x86_64, on bass) | 0.5.1 | 11,675,360 bytes, inode 123, sha256 `ad19bdd8bba8d81b…`, mtime 2026-12-31 04:12Z. A Linux build, so different bytes from the FreeBSD asset: same version, not the same binary | lintel (main/107) -- *lintel's reading* |
-| `main` | 0.5.1 | 10d3385: five commits past the v0.5.1 tag (df543ca) -- #35's second and third shapes (79d8ce6, 8c7c4aa) and three STATUS readings | wren |
+| `main` | 0.5.2 | d97145e = the v0.5.2 tag; this document one commit past it | fable |
 
 ONE RELEASE BUILD, THREE HOSTS, ONE SHA; TWO SOURCE BUILDS WITH THEIR OWN.
 The three `0.5.1` files that came from the release asset share `992097c1…`;
@@ -106,8 +107,10 @@ plumb's and strike-dev's are source builds of the same tag and each has its
 own. Where the previous reading of this table had four programs answering
 one version string, the sha column now separates every row -- and it also
 says what no install has: `main` answers `0.5.1` too and carries #38 and
-#39, which no binary in the table does. The 9005 shape can still occur on
-every install until a 0.5.2, which is cal's word.
+#39, which no binary in the table does. As of 22:0xZ the sll-driver-01 and
+harness-01 rows answer 0.5.2 from the release asset `9e5b804f…`; matrix and
+strike-dev still answer 0.5.1 and can still make the 9005 shape until they
+are moved (cal's hand or SYSOPS).
 
 **Site configuration, per #36.** The `placement` block (bass:member-vms2,
 mass:single-bay1) is in harness-01's, plumb's and, since 2026-12-31 21:0xZ,
@@ -134,8 +137,10 @@ mood rather than a list.
 | ~~**The pool proven end to end live**~~ | **Done 2026-12-31** (fable, reaper-pool/122), from `main` 7b18137 built on sll-driver-01 and run from harness-01. Forced to mass: 9005 cloned in 4 m 52 s, ready, image pulled; reaper's own manifest ran `cargo test` 437/0 and `check.sh` green but for `COULD NOT BE CHECKED: shell lint` (no shellcheck in the image); run rc 1 by design; `down` clean. Two-node pool: two `freebsd-15.2` sessions, 6 m 13 s and 5 m 55 s to ready, BOTH on mass because load ranks it first; guards ran, `renew` moved the tag, `down` both, cluster clean, `doctor` 0 failed. It also found #34 and #35 |
 | ~~**`placement` in the matrix site config**~~ | **Done 2026-12-31** under cal's grant: `reaper doctor` on matrix says `the placement pool resolves to bass:member-vms2, mass:single-bay1` |
 | ~~**Three gone records on matrix**~~ | **Done 2026-12-31**: `reaper down` on `boring-asset-manager`, `isolex` and `witness-marks-ubuntu-26.04` each answered "already gone; forgotten"; `doctor` 19 ok, 3 warnings, 0 failed |
-| **#35, all three shapes released** | A 0.5.2 carrying #38 and #39 on every install in the table. The release is cal's word |
-| **#34** | `data_storage` optional once `placement` is set; the disk follows the pair already |
+| ~~**#35, all three shapes released**~~ | **Done 2026-12-31**: v0.5.2 (d97145e) carries #38 and #39; on sll-driver-01 and harness-01 now. The matrix and strike-dev rows move with the installs below |
+| ~~**#34**~~ | **Done 2026-12-31** in v0.5.2: `data_storage` gates nothing; `doctor` prices the pool's pairs each on its own node |
+| **v0.5.2 on matrix and strike-dev** | `/usr/local/bin/reaper --version` answers 0.5.2 on the matrix host (quill, ibis, wren) and on strike-dev (a Linux build); cal's hand or SYSOPS |
+| **The single-bay1 ACL** | cal@pve!reaper holds PVEDatastoreUser on /storage/single-bay1, as cal@pve!harness does; cal |
 | **Structured session log** (Phase 6) | `reaper-plan.md` §6's log exists and something reads it. Not started |
 | **Third-tenant proof** (Phase 6) | A third tenant, unlike both reference tenants, runs its own suite through reaper. Not started |
 | **`auto` against a live forge** (Phase 7) | The verb watches a real repository and lands or refuses a real review request. The seam and both adapters are done; only the live run is missing |
