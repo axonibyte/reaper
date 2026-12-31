@@ -4361,3 +4361,169 @@ fn a_green_request_the_forge_refuses_to_merge_is_commented_not_retried() {
     assert!(s.forge.merged().is_empty());
     h.ok(&["down"]);
 }
+
+// ---------------------------------------------------------------------------
+// The record before the clone (issue #35, the 2026-12-31 shape)
+//
+// Machine 9005 was untagged (the tag is written after the clone), protected
+// (inherited from the template) and unrecorded (the record was written after
+// the create returned) -- three ways to be unreachable at once. The first two
+// are the provider's and were fixed in its create and destroy. The third is
+// this box's: a process that DIES inside the clone -- a closed terminal, a
+// kill, the box going down -- runs no error path, so nothing written after
+// the create can exist. A record written before the clone is the only one of
+// the three a death cannot take.
+// ---------------------------------------------------------------------------
+
+/// An `up` that dies inside the clone, as a kill leaves it: the stand-in holds
+/// the clone's task open, the process is killed once the clone has been asked
+/// for, and whatever it wrote before that is all that survives. Returns the
+/// identifier the clone was making, which the stand-in holds from the moment
+/// it was asked.
+fn up_killed_inside_the_clone(h: &Harness) -> String {
+    h.hypervisor.stall_operations(true);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_reaper"))
+        .arg("up")
+        .current_dir(&h.dir)
+        .env("REAPER_CONFIG", h.dir.join("config.toml"))
+        .env("REAPER_STATE", h.dir.join("sessions.json"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn up");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !h.hypervisor.paths().iter().any(|p| p.ends_with("/clone")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the clone was never asked for"
+        );
+        assert!(
+            child.try_wait().expect("poll").is_none(),
+            "`up` exited before the clone was asked for"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().expect("kill");
+    let _ = child.wait();
+    h.hypervisor.stall_operations(false);
+    let machines = h.machines();
+    assert_eq!(
+        machines.len(),
+        1,
+        "the clone made one machine: {machines:?}"
+    );
+    machines[0].clone()
+}
+
+#[test]
+fn an_up_that_dies_inside_the_clone_leaves_a_record_down_can_finish() {
+    let h = Harness::new("diedcloning");
+    let machine = up_killed_inside_the_clone(&h);
+
+    // The record names the machine and says what it is. Read from the store
+    // rather than inferred from a verb's prose, because the store is what
+    // `down` is aimed by.
+    let stored = std::fs::read_to_string(h.dir.join("sessions.json")).expect("store");
+    assert!(
+        stored.contains(&format!("\"{machine}\"")),
+        "the record must name the machine the clone was making: {stored}"
+    );
+    assert!(
+        stored.contains("\"creating\": true") || stored.contains("\"creating\":true"),
+        "and say that its create never finished: {stored}"
+    );
+
+    let listed = h.ok(&["list"]);
+    assert!(
+        listed.contains("a-project") && listed.contains("creating"),
+        "`list` shows the session and what it is: {listed}"
+    );
+    assert!(
+        !listed.contains("(grace)") && !listed.contains("EXPIRED"),
+        "neither is true of a machine that was never tagged -- both promise a sweeper \
+         that is not coming: {listed}"
+    );
+
+    // As a clone of a protected template is left: the protection is cleared
+    // by the write that never happened.
+    h.hypervisor.protect(&machine);
+    let said = h.ok(&["down"]);
+    assert!(
+        h.machines().is_empty(),
+        "`down` must finish the job the dead `up` could not: {said}"
+    );
+    assert!(h.ok(&["list"]).contains("no sessions"));
+}
+
+#[test]
+fn a_clone_failure_the_provider_cleaned_up_leaves_no_record_behind() {
+    // The early record exists for the death. A FAILURE comes back through the
+    // provider, which destroyed what it made, and a record outliving that
+    // would show `list` a session for a machine that is not there until
+    // somebody ran `down` on nothing.
+    let h = Harness::new("cleanfail");
+    h.hypervisor.disk_allocation_fails(true);
+    let err = h.fails(&["up"]);
+    assert!(err.contains("destroyed"), "the provider cleaned up: {err}");
+    assert!(h.machines().is_empty());
+    assert!(
+        h.ok(&["list"]).contains("no sessions"),
+        "a settled failure leaves no record"
+    );
+    assert!(
+        !err.contains("reaper down"),
+        "no way out is named when there is nothing to get out of: {err}"
+    );
+}
+
+#[test]
+fn a_clone_failure_whose_leftover_could_not_be_destroyed_keeps_the_record() {
+    let h = Harness::new("stuckfail");
+    h.hypervisor.disk_allocation_fails(true);
+    h.hypervisor.refuse_destroy(true);
+    let err = h.fails(&["up"]);
+    assert!(err.contains("reaper down"), "the way out is named: {err}");
+    assert_eq!(h.machines().len(), 1, "the leftover is still there");
+    let listed = h.ok(&["list"]);
+    assert!(
+        listed.contains("a-project") && listed.contains("creating"),
+        "the record stays, and says what it is: {listed}"
+    );
+
+    h.hypervisor.refuse_destroy(false);
+    h.ok(&["down"]);
+    assert!(h.machines().is_empty(), "`down` finishes the job");
+}
+
+#[test]
+fn down_on_an_unfinished_create_it_cannot_destroy_does_not_promise_a_sweeper() {
+    let h = Harness::new("unfinishedstuck");
+    let _machine = up_killed_inside_the_clone(&h);
+    h.hypervisor.refuse_destroy(true);
+    let err = h.fails(&["down"]);
+    assert!(
+        err.contains("never finished") && err.contains("no expiry"),
+        "the record is kept and the missing tag is named: {err}"
+    );
+    assert!(
+        !err.contains("collected regardless"),
+        "that reassurance is false for an untagged machine: {err}"
+    );
+    assert!(h.ok(&["list"]).contains("a-project"), "kept visible");
+}
+
+#[test]
+fn doctor_names_a_create_that_never_finished() {
+    // Its machine carries no tag, so the provider's pool-hygiene line is the
+    // only other place it could appear, and that line cannot say which
+    // session it was. This box's record can.
+    let h = Harness::new("doctorunfinished");
+    let _ = up_killed_inside_the_clone(&h);
+    let out = h.run(&["doctor"]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        said.contains("WARN  unfinished creates") && said.contains("a-project"),
+        "{said}"
+    );
+    assert!(said.contains("reaper down"), "and the way out: {said}");
+}

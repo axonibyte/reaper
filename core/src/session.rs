@@ -221,6 +221,19 @@ pub struct Session {
     /// than the one it guards.
     #[serde(default)]
     pub node: Option<String>,
+
+    /// `true` from the moment the provider named the identifier it would make
+    /// this machine under until `up` heard that it had. Written BEFORE the
+    /// clone, so a process that dies inside it still leaves a record `down`
+    /// can aim at: the clone's machine carries no expiry tag yet, and without
+    /// a record nothing could ever reach it (issue #35, the 2026-12-31 shape
+    /// -- a death, unlike a failure, runs no error path).
+    ///
+    /// Absent reads as `false`, which is what every record a finished `up`
+    /// wrote means anyway. Additive with no bump to `VERSION`, for
+    /// `provider`'s reason above.
+    #[serde(default)]
+    pub creating: bool,
 }
 
 impl Session {
@@ -243,6 +256,13 @@ impl Session {
     /// TTL applies, and `EXPIRED` when neither has any time left -- which is
     /// not cosmetic, since the sweeper may take the machine at any moment.
     pub fn expires_cell(&self, now: SystemTime) -> String {
+        // A create that never finished has no expiry to show: the machine, if
+        // it exists, was never tagged, so neither the grace nor EXPIRED would
+        // be true of it -- the sweeper is not coming. The cell says what the
+        // record is instead, and `reaper down` is the way out.
+        if self.creating {
+            return "creating".to_string();
+        }
         match self.remaining(now) {
             None => "EXPIRED".to_string(),
             Some(left) if self.ready_at.is_none() => {

@@ -68,6 +68,42 @@ pub struct CreateRequest {
     pub expires_at: SystemTime,
 }
 
+/// Told which identifier a create is ABOUT TO act on, before it acts.
+///
+/// A session's record used to be written when `create` returned. A process
+/// that died inside the clone -- a closed terminal, a kill, a box going down
+/// -- therefore left a machine nothing knew about: it carries no expiry tag
+/// yet, so the sweeper never collects it, and with no record `down` has
+/// nothing to aim at. The error paths learned to name the machine
+/// (`OutcomeUnknown::machine`); a death runs no error path. Only something
+/// written BEFORE the clone survives it (issue #35, the 2026-12-31 shape).
+///
+/// So the provider says which identifier it is about to use, and the caller
+/// writes its record then. `claimed` returning an error aborts the create
+/// before anything exists under that identifier: a machine that could not be
+/// recorded is exactly the machine this exists to prevent, and nothing has
+/// been made yet.
+///
+/// `released` is the collision path: the identifier turned out to be held by
+/// something the listing did not show, nothing of ours was made under it,
+/// and the provider is moving on to the next one. A record that kept naming
+/// it would aim a later `down` at somebody else's machine.
+pub trait CreateWatch {
+    fn claimed(&self, machine: &MachineRef) -> Result<()>;
+    fn released(&self, machine: &MachineRef);
+}
+
+/// A caller with nothing to record. The doctor's canary is one: it is made
+/// already expired, so the sweeper is its record.
+pub struct Unwatched;
+
+impl CreateWatch for Unwatched {
+    fn claimed(&self, _: &MachineRef) -> Result<()> {
+        Ok(())
+    }
+    fn released(&self, _: &MachineRef) {}
+}
+
 /// A machine the provider is responsible for.
 #[derive(Debug, Clone)]
 pub struct MachineSummary {
@@ -203,7 +239,12 @@ pub trait Provider {
     /// exists. Implementations that cannot set both atomically should set the
     /// expiry as their very next call, and destroy what they made if that
     /// fails -- they know the identifier, so leaking it would be carelessness.
-    fn create(&self, req: &CreateRequest) -> Result<MachineRef>;
+    ///
+    /// `watch.claimed` is called with each identifier BEFORE anything exists
+    /// under it, and its error ends the create; `watch.released` follows a
+    /// claim the provider abandoned without making anything. See
+    /// `CreateWatch` for why the order is the contract.
+    fn create(&self, req: &CreateRequest, watch: &dyn CreateWatch) -> Result<MachineRef>;
 
     /// Where inside its own cluster this provider put the machine, in the
     /// provider's own vocabulary, or `None` where the idea does not apply.

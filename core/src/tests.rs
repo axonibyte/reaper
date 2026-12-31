@@ -296,6 +296,7 @@ fn session(name: &str, machine: &str) -> Session {
         synced_at: None,
         provider: Some("a-provider".to_string()),
         node: Some("a-place".to_string()),
+        creating: false,
     }
 }
 
@@ -2219,6 +2220,7 @@ fn a_provider_without_diagnostics_says_so_rather_than_answering_ok() {
         fn create(
             &self,
             _: &crate::provider::CreateRequest,
+            _: &dyn crate::provider::CreateWatch,
         ) -> crate::provider::Result<crate::MachineRef> {
             unimplemented!()
         }
@@ -2286,6 +2288,31 @@ fn a_record_written_before_placement_existed_still_loads() {
     // precedent this one follows rather than invents.
     assert_eq!(s.job, None);
     assert_eq!(s.ready_at, None);
+    assert!(
+        !s.creating,
+        "a record from before creates were recorded first was written by a finished `up`"
+    );
+}
+
+/// A record written before its clone has nothing truthful to say under
+/// EXPIRES -- its machine was never tagged -- so the cell names the state
+/// instead, whatever the clock says.
+#[test]
+fn a_record_still_creating_names_that_in_place_of_an_expiry() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut s = session("a-session", "a-machine");
+    s.created_at = now;
+    s.expires_at = now + Duration::from_secs(600);
+    s.ready_at = None;
+    assert!(s.expires_cell(now).contains("(grace)"), "the control");
+
+    s.creating = true;
+    assert_eq!(s.expires_cell(now), "creating");
+    assert_eq!(
+        s.expires_cell(now + Duration::from_secs(601)),
+        "creating",
+        "EXPIRED would promise a sweeper that is not coming for an untagged machine"
+    );
 }
 
 /// AND IT IS REWRITTEN ON ITS NEXT TOUCH. A record that loaded without a

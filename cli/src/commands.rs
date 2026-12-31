@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use reaper_core::config::Config;
-use reaper_core::provider::{CreateRequest, MachineRef, MachineSummary, Provider, ProviderError};
+use reaper_core::provider::{
+    CreateRequest, CreateWatch, MachineRef, MachineSummary, Provider, ProviderError, Unwatched,
+};
 use reaper_core::session::{Session, Store};
 use reaper_core::sync;
 use reaper_core::transport::{Ssh, Transport};
@@ -122,6 +124,90 @@ fn ttl_for(
         }
     }
     Ok(cfg.session.default_ttl)
+}
+
+/// Writes the session's record the moment the provider names the identifier
+/// it is about to clone into -- see `CreateWatch`. The machine will exist
+/// before `create` returns, so the record has to exist before `create` is
+/// allowed to begin; a process that dies in between then leaves a record
+/// `down` can finish from, where it used to leave an untagged machine that
+/// nothing knew about.
+struct RecordBeforeClone<'a> {
+    store: &'a Store,
+    /// Everything but the machine, which the provider has not chosen yet.
+    /// Its `machine` is a placeholder and is REPLACED at every use; no record
+    /// carrying it is ever written.
+    draft: Session,
+}
+
+impl CreateWatch for RecordBeforeClone<'_> {
+    fn claimed(&self, machine: &MachineRef) -> reaper_core::provider::Result<()> {
+        let mut record = self.draft.clone();
+        record.machine = machine.clone();
+        record.creating = true;
+        self.store.put(record).map_err(|e| {
+            ProviderError::Refused(format!(
+                "the session record could not be written before the clone ({e}), so                  nothing was created: a machine with no record is the one thing                  nothing could ever take down"
+            ))
+        })
+    }
+
+    fn released(&self, machine: &MachineRef) {
+        // Nothing of ours is behind this identifier, so the record naming it
+        // goes; the next claim writes the next one under the same key. Said
+        // rather than swallowed if it cannot: `up` settles whatever is left
+        // when the create ends, but the operator should know the store
+        // misbehaved.
+        if let Err(e) = self.store.remove(&self.draft.name) {
+            warn_line!(
+                "{}: could not forget the record naming {machine}, which turned out to be                  somebody else's ({e}); `up` reconciles it when the create ends",
+                self.draft.name
+            );
+        }
+    }
+}
+
+/// What `up` does with a record its watch wrote for a create that then
+/// FAILED. The provider has said what happened; the record was written for
+/// the case where nothing could. It is judged against the cluster rather
+/// than the error's prose:
+///
+///   - no such machine (the provider cleaned up, or never got that far):
+///     forgotten, and there is nothing to say;
+///   - the machine is there bearing another session's name (a collision
+///     the loop stepped over and could not forget): forgotten -- aiming
+///     `down` at it would destroy somebody else's machine;
+///   - the machine is there and may be ours, or the cluster cannot be
+///     asked: KEPT, and the returned hint says `down` finishes the job.
+fn settle_unfinished_record(store: &Store, provider: &dyn Provider, name: &str) -> String {
+    let record = match store.get(name) {
+        Ok(Some(r)) if r.creating => r,
+        _ => return String::new(),
+    };
+    let kept_because = match provider.list() {
+        Ok(machines) => match machines.iter().find(|m| m.machine == record.machine) {
+            None => None,
+            Some(found) if provider.summary_bears_name_of(found, name) == Some(false) => None,
+            Some(_) => Some(format!("machine {} is still there", record.machine)),
+        },
+        Err(why) => Some(format!(
+            "the cluster could not be asked whether {} exists ({why})",
+            record.machine
+        )),
+    };
+    match kept_because {
+        Some(why) => format!(
+            " -- {why}, so it stays recorded as session {name:?} and `reaper down {name}` finishes the job"
+        ),
+        None => {
+            if let Err(e) = store.remove(name) {
+                warn_line!(
+                    "{name}: nothing was left behind, but the record of the attempt could not                      be forgotten ({e}); `reaper down {name}` will"
+                );
+            }
+            String::new()
+        }
+    }
 }
 
 pub fn up(
@@ -334,7 +420,29 @@ pub fn up(
             data_disk_gb: Some(g.resources.disk_gb.unwrap_or(cfg.session.default_disk_gb)),
             expires_at: created_at + cfg.session.ready_grace,
         };
-        let machine = match provider.create(&request) {
+        // One record shape for every way the create can end, and the watch
+        // writes the first of them BEFORE the clone begins.
+        let watch = RecordBeforeClone {
+            store: &store,
+            draft: Session {
+                name: name.clone(),
+                project: manifest.project.clone(),
+                guest: g.name.clone(),
+                job: job.name.clone(),
+                template: template.clone(),
+                machine: MachineRef::new(""),
+                node: None,
+                address: None,
+                created_at,
+                ready_at: None,
+                expires_at: created_at + cfg.session.ready_grace,
+                ttl,
+                synced_at: None,
+                provider: Some(provider.name().to_string()),
+                creating: false,
+            },
+        };
+        let machine = match provider.create(&request, &watch) {
             Ok(machine) => machine,
             // A CREATE WHOSE OUTCOME IS UNKNOWN STILL GETS A RECORD, when the
             // provider can say which machine it was about.
@@ -357,25 +465,17 @@ pub fn up(
                 detail,
                 machine: Some(machine),
             }) => {
-                let orphan = Session {
-                    name: name.clone(),
-                    project: manifest.project.clone(),
-                    guest: g.name.clone(),
-                    job: job.name.clone(),
-                    template: template.clone(),
-                    machine: machine.clone(),
-                    // Unknown, like the outcome: the create never returned, so
-                    // nothing asked the provider where it put this. `down`
-                    // skips the placement check when a record cannot say.
-                    node: None,
-                    address: None,
-                    created_at,
-                    ready_at: None,
-                    expires_at: created_at + cfg.session.ready_grace,
-                    ttl,
-                    synced_at: None,
-                    provider: Some(provider.name().to_string()),
-                };
+                // The watch has usually written this already; a provider
+                // that names a machine here without having claimed it first
+                // gets the same record now. Its place stays unknown, like
+                // the outcome: the create never returned, so nothing asked
+                // where it was put, and `down` skips the placement check
+                // when a record cannot say. It is still `creating`: the
+                // machine was never tagged, and the cell must not promise a
+                // sweeper.
+                let mut orphan = watch.draft.clone();
+                orphan.machine = machine.clone();
+                orphan.creating = true;
                 let kept = store.put(orphan).is_ok();
                 return Err(format!(
                     "{name}: {detail}{}",
@@ -387,31 +487,25 @@ pub fn up(
                 )
                 .into());
             }
-            Err(e) => return Err(e.into()),
+            // A KNOWN failure. The provider said what it did about the
+            // machine; the record written before the clone is settled
+            // against the cluster, and the hint says so only when it stays.
+            Err(e) => {
+                let hint = settle_unfinished_record(&store, provider.as_ref(), &name);
+                return Err(format!("{name}: {e}{hint}").into());
+            }
         };
 
-        // Recorded before anything slow happens. An interrupted `up` must still
-        // leave a session `down` can find; the alternative is a machine running
-        // that nothing knows about.
-        let mut session = Session {
-            name: name.clone(),
-            project: manifest.project.clone(),
-            guest: g.name.clone(),
-            job: job.name.clone(),
-            template,
-            machine: machine.clone(),
-            // Asked of the provider rather than assumed from configuration:
-            // the chooser may have put this anywhere in the pool, and a
-            // record that cannot say where cannot find it again.
-            node: provider.placed_on(&machine),
-            address: None,
-            created_at,
-            ready_at: None,
-            expires_at: created_at + cfg.session.ready_grace,
-            ttl,
-            synced_at: None,
-            provider: Some(provider.name().to_string()),
-        };
+        // Recorded again now that the machine is known to exist, replacing
+        // the `creating` record the watch wrote: an interrupted `up` from
+        // here on leaves a session `down` can find, carrying its grace
+        // expiry, so the sweeper is the backstop as well.
+        let mut session = watch.draft.clone();
+        session.machine = machine.clone();
+        // Asked of the provider rather than assumed from configuration: the
+        // chooser may have put this anywhere in the pool, and a record that
+        // cannot say where cannot find it again.
+        session.node = provider.placed_on(&machine);
         store.put(session.clone())?;
 
         provider.start(&machine)?;
@@ -1308,12 +1402,27 @@ pub fn down(session: Option<String>, all: bool, manifest_path: Option<PathBuf>) 
                 // The session stays in the store deliberately: forgetting it
                 // here would hide a machine that still exists. It carries an
                 // expiry, so the sweeper is the backstop either way.
-                warn_line!(
-                    "{}: could not destroy {}: {e}. The session is kept so it \
-                     stays visible; its expiry means it will be collected regardless",
-                    s.name,
-                    s.machine
-                );
+                if s.creating {
+                    // No expiry was ever written to this machine -- its
+                    // create did not finish -- so the usual reassurance
+                    // would be false here. There is no backstop but a retry.
+                    warn_line!(
+                        "{}: could not destroy {}: {e}. The session is kept so it \
+                         stays visible. Its create never finished, so the machine \
+                         carries no expiry and nothing will collect it on its own: \
+                         run `reaper down {}` again once it can be destroyed",
+                        s.name,
+                        s.machine,
+                        s.name
+                    );
+                } else {
+                    warn_line!(
+                        "{}: could not destroy {}: {e}. The session is kept so it \
+                         stays visible; its expiry means it will be collected regardless",
+                        s.name,
+                        s.machine
+                    );
+                }
             }
         }
     }
@@ -2410,6 +2519,38 @@ pub fn doctor(
         Err(e) => r.line("session store", Health::Fail, &e.to_string()),
     }
 
+    // Creates that never finished. Their machines, where they exist, carry
+    // no expiry tag -- the sweeper will not report them and will not take
+    // them -- so this box's records are the one place they show up at all.
+    match store.list() {
+        Ok(sessions) => {
+            let unfinished: Vec<&str> = sessions
+                .iter()
+                .filter(|s| s.creating)
+                .map(|s| s.name.as_str())
+                .collect();
+            if !unfinished.is_empty() {
+                r.line(
+                    "unfinished creates",
+                    Health::Warn,
+                    &format!(
+                        "{} record(s) name a create that never finished: {}. Each machine, \
+                         if it exists, carries no expiry and nothing will collect it; \
+                         `reaper down <session>` destroys it, or forgets the record if \
+                         there is nothing there",
+                        unfinished.len(),
+                        unfinished.join(", ")
+                    ),
+                );
+            }
+        }
+        Err(e) => r.line(
+            "unfinished creates",
+            Health::Fail,
+            &format!("the session store could not be read, so none can be looked for: {e}"),
+        ),
+    }
+
     // Registry coherence: two guests naming one template is legal and worth a
     // person's eyes -- their sessions clone the same machine.
     {
@@ -2574,14 +2715,19 @@ fn run_canary(r: &mut Report, cfg: &Config, provider: &dyn Provider, within: Dur
     };
 
     let born_expired = SystemTime::now() - Duration::from_secs(1);
-    let machine = match provider.create(&CreateRequest {
-        name: "reaper-doctor-canary".into(),
-        template,
-        cores: None,
-        ram_gb: None,
-        data_disk_gb: None,
-        expires_at: born_expired,
-    }) {
+    // Unwatched: the canary is born expired, so the sweeper is its record,
+    // and a store entry for it would outlive the thing it named.
+    let machine = match provider.create(
+        &CreateRequest {
+            name: "reaper-doctor-canary".into(),
+            template,
+            cores: None,
+            ram_gb: None,
+            data_disk_gb: None,
+            expires_at: born_expired,
+        },
+        &Unwatched,
+    ) {
         Ok(m) => m,
         Err(e) => {
             r.line(

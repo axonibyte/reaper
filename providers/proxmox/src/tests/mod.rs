@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reaper_core::provider::{CreateRequest, MachineRef, Provider, ProviderError};
+use reaper_core::provider::{CreateRequest, MachineRef, Provider, ProviderError, Unwatched};
 use serde_json::json;
 
 use super::*;
@@ -104,7 +104,7 @@ fn an_identifier_the_listing_cannot_see_is_stepped_over_rather_than_fatal() {
 
     let p = provider_for(&pve);
     let m = p
-        .create(&request("a-session", 1_700_000_000))
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect("a leftover configuration must cost this session an identifier, not the session");
 
     assert_eq!(
@@ -145,7 +145,7 @@ fn a_leftover_is_never_destroyed_on_the_strength_of_our_own_failed_clone() {
     pve.hide_from_listing(9001);
 
     let p = provider_for(&pve);
-    p.create(&request("a-session", 1_700_000_000))
+    p.create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect("create");
 
     let leftover = pve.vm(9001).expect("the machine that was already there");
@@ -183,7 +183,7 @@ fn a_range_full_of_leftovers_is_refused_with_the_identifiers_named() {
     });
 
     let p = provider_for(&pve);
-    let Err(e) = p.create(&request("a-session", 1_700_000_000)) else {
+    let Err(e) = p.create(&request("a-session", 1_700_000_000), &Unwatched) else {
         panic!("a range that is entirely leftovers cannot produce a session");
     };
     let text = e.to_string();
@@ -214,7 +214,7 @@ fn a_listing_that_cannot_be_read_is_not_an_empty_cluster() {
         "and it must say what went wrong: {e}"
     );
 
-    let Err(e) = p.create(&request("a-session", 1_700_000_000)) else {
+    let Err(e) = p.create(&request("a-session", 1_700_000_000), &Unwatched) else {
         panic!("nothing may be allocated against a listing that could not be read");
     };
     assert!(e.to_string().contains("not a list"), "{e}");
@@ -259,7 +259,7 @@ fn creating_clones_the_template_and_tags_it_with_an_expiry() {
     let p = provider_for(&pve);
 
     let m = p
-        .create(&request("a-session", 1_700_000_000))
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect("create");
     let id: u32 = m.as_str().parse().expect("numeric identifier");
     assert!((9000..=9099).contains(&id));
@@ -278,7 +278,9 @@ fn creating_tags_before_starting_and_does_not_start_at_all() {
     // starting is somebody else's decision.
     let pve = pve_with_template();
     let p = provider_for(&pve);
-    let m = p.create(&request("a-session", 1_700_000_000)).unwrap();
+    let m = p
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
+        .unwrap();
 
     let calls = pve.calls();
     let clone_at = calls
@@ -307,7 +309,9 @@ fn a_machine_that_cannot_be_given_an_expiry_is_destroyed_rather_than_leaked() {
     let p = provider_for(&pve);
     pve.with_state(|s| s.reject_config_writes = true);
 
-    let e = p.create(&request("a-session", 1_700_000_000)).unwrap_err();
+    let e = p
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
+        .unwrap_err();
     assert!(e.to_string().contains("has been destroyed"), "{e}");
 
     let leftovers: Vec<u32> =
@@ -324,7 +328,7 @@ fn a_template_outside_the_permitted_range_is_refused_before_any_request() {
     // destroying it.
     req.template = "8100".into();
 
-    let e = p.create(&req).unwrap_err();
+    let e = p.create(&req, &Unwatched).unwrap_err();
     assert!(matches!(e, ProviderError::Refused(_)), "{e}");
     assert_eq!(pve.request_count(), 0, "refusal must precede the network");
 }
@@ -346,7 +350,7 @@ fn creating_when_every_identifier_is_taken_is_refused_clearly() {
     });
     let p = provider_for(&pve);
 
-    let e = p.create(&request("a-session", 1)).unwrap_err();
+    let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
     assert!(e.to_string().contains("in use"), "{e}");
 }
 
@@ -514,7 +518,7 @@ fn a_failed_task_is_reported_with_the_reason_the_api_gave() {
     pve.with_state(|s| s.next_task_fails = Some("storage is full".into()));
     let p = provider_for(&pve);
 
-    let e = p.create(&request("a-session", 1)).unwrap_err();
+    let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
     assert!(e.to_string().contains("storage is full"), "{e}");
 }
 
@@ -698,7 +702,9 @@ fn identifier_allocation_avoids_machines_this_provider_cannot_see() {
     });
     let p = provider_for(&pve);
 
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     let id: u32 = m.as_str().parse().unwrap();
     assert_eq!(
         id, 9003,
@@ -886,7 +892,9 @@ fn a_blank_disk_is_attached_at_the_requested_size() {
     let pve = pve_with_template();
     let p = provider_for(&pve);
 
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     let disks = pve.attached_disks(m.as_str());
 
     assert_eq!(
@@ -910,7 +918,7 @@ fn the_guards_are_written_first_and_the_disk_in_a_call_of_its_own() {
     // the property.
     let pve = pve_with_template();
     let p = provider_for(&pve);
-    p.create(&request("a-session", 1_700_000_000))
+    p.create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect("create");
 
     // Writes only. Reading the template's configuration to price the session
@@ -960,7 +968,7 @@ fn a_tag_write_that_fails_after_the_clone_leaves_no_protected_orphan() {
     pve.reject_tag_writes(true);
     let p = provider_for(&pve);
     let e = p
-        .create(&request("a-session", 1_700_000_000))
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect_err("the tag write is refused");
     assert!(
         e.to_string().contains("has been destroyed"),
@@ -988,7 +996,7 @@ fn a_protection_clear_that_fails_names_the_hand_fix() {
     pve.with_state(|s| s.reject_config_writes = true);
     let p = provider_for(&pve);
     let e = p
-        .create(&request("a-session", 1_700_000_000))
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect_err("every config write is refused");
     let text = e.to_string();
     assert!(
@@ -1010,7 +1018,7 @@ fn destroy_clears_protection_before_it_deletes() {
     let pve = pve_with_template();
     let p = provider_for(&pve);
     let m = p
-        .create(&request("a-session", 1_700_000_000))
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect("create");
     // The machine ends up protected after the fact -- as 9005 and 9006 were.
     pve.protect(m.as_str());
@@ -1042,7 +1050,7 @@ fn a_template_that_carries_its_own_disk_gets_no_second_one() {
     let mut req = request("a-session", 1);
     req.data_disk_gb = None;
 
-    let m = p.create(&req).expect("create");
+    let m = p.create(&req, &Unwatched).expect("create");
     assert!(
         pve.attached_disks(m.as_str()).is_empty(),
         "nothing should have been attached"
@@ -1071,7 +1079,7 @@ fn asking_for_a_disk_with_nowhere_to_put_it_is_refused_clearly() {
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).unwrap();
     p.set_poll_interval(Duration::from_millis(5));
 
-    let e = p.create(&request("a-session", 1)).unwrap_err();
+    let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
     assert!(e.to_string().contains("data_storage"), "{e}");
 }
 
@@ -1096,7 +1104,9 @@ fn the_disk_slot_is_configurable() {
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).unwrap();
     p.set_poll_interval(Duration::from_millis(5));
 
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     let disks = pve.attached_disks(m.as_str());
     assert_eq!(
         disks.get("scsi3").map(String::as_str),
@@ -1146,7 +1156,9 @@ fn a_session_is_destroyable_even_though_its_template_is_protected() {
     pve.protect("9000");
     let p = provider_for(&pve);
 
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     assert!(
         !pve.is_protected(m.as_str()),
         "the session inherited protection and could never be destroyed"
@@ -1163,7 +1175,8 @@ fn protection_is_cleared_before_the_machine_is_ever_started() {
     let pve = pve_with_template();
     pve.protect("9000");
     let p = provider_for(&pve);
-    p.create(&request("a-session", 1)).expect("create");
+    p.create(&request("a-session", 1), &Unwatched)
+        .expect("create");
 
     let paths = pve.paths();
     let config_at = pve
@@ -1212,7 +1225,9 @@ fn a_disk_that_cannot_be_allocated_leaves_a_collectable_machine() {
 
     let mut req = request("a-session", 1);
     req.data_disk_gb = Some(64);
-    let err = p.create(&req).expect_err("the disk cannot be allocated");
+    let err = p
+        .create(&req, &Unwatched)
+        .expect_err("the disk cannot be allocated");
 
     // The failure is reported as the disk's, not as a missing expiry: the
     // expiry went on fine, and sending someone to look at tagging would be
@@ -1242,7 +1257,7 @@ fn the_guards_are_written_before_the_disk_is_attempted() {
 
     let mut req = request("a-session", 1);
     req.data_disk_gb = Some(8);
-    p.create(&req).expect("create");
+    p.create(&req, &Unwatched).expect("create");
 
     let bodies = pve.config_bodies();
     // Three writes now, not two: protection alone, then the tag, then the
@@ -1284,7 +1299,8 @@ fn the_template_itself_is_never_unprotected() {
     let pve = pve_with_template();
     pve.protect("9000");
     let p = provider_for(&pve);
-    p.create(&request("a-session", 1)).expect("create");
+    p.create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     assert!(pve.is_protected("9000"), "the template must stay protected");
 }
 
@@ -1351,7 +1367,9 @@ fn destroying_a_machine_the_sweeper_already_took_reports_it_gone() {
     // session can never be cleared.
     let pve = pve_with_template();
     let p = provider_for(&pve);
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     pve.collect(m.as_str()); // as the sweeper would
 
     let e = p.destroy(&m).unwrap_err();
@@ -1367,7 +1385,9 @@ fn a_genuine_credential_failure_is_not_mistaken_for_a_missing_machine() {
     // session record that is the only convenient trace of it.
     let pve = pve_with_template();
     let p = provider_for(&pve);
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     pve.with_state(|s| s.unauthorized = true);
 
     let e = p.destroy(&m).unwrap_err();
@@ -1392,7 +1412,7 @@ fn a_session_that_would_fill_the_storage_is_refused_before_anything_is_made() {
 
     let mut req = request("a-session", 1_700_000_000);
     req.data_disk_gb = Some(64);
-    let err = p.create(&req).expect_err("should have refused");
+    let err = p.create(&req, &Unwatched).expect_err("should have refused");
 
     let message = err.to_string();
     assert!(message.contains("free"), "{message}");
@@ -1421,7 +1441,10 @@ fn room_is_counted_per_storage_and_includes_the_template_being_copied() {
 
     let mut req = request("a-session", 1_700_000_000);
     req.data_disk_gb = None;
-    assert!(p.create(&req).is_err(), "the boot copy has to count too");
+    assert!(
+        p.create(&req, &Unwatched).is_err(),
+        "the boot copy has to count too"
+    );
 }
 
 #[test]
@@ -1432,7 +1455,7 @@ fn a_session_that_fits_is_created() {
 
     let mut req = request("a-session", 1_700_000_000);
     req.data_disk_gb = Some(64);
-    assert!(p.create(&req).is_ok());
+    assert!(p.create(&req, &Unwatched).is_ok());
 }
 
 #[test]
@@ -1447,7 +1470,7 @@ fn a_storage_that_will_not_say_how_full_it_is_does_not_stop_a_session() {
     let mut req = request("a-session", 1_700_000_000);
     req.data_disk_gb = Some(64);
     assert!(
-        p.create(&req).is_ok(),
+        p.create(&req, &Unwatched).is_ok(),
         "an unreadable storage must not block a session"
     );
 }
@@ -1513,7 +1536,7 @@ fn refusing_a_disk_with_nowhere_to_put_it_creates_nothing() {
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).unwrap();
     p.set_poll_interval(Duration::from_millis(5));
 
-    let e = p.create(&request("a-session", 1)).unwrap_err();
+    let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
     assert!(e.to_string().contains("data_storage"), "{e}");
     assert!(
         pve.session_machines().is_empty(),
@@ -1535,7 +1558,7 @@ fn a_failed_clone_leaves_nothing_behind() {
     pve.with_state(|s| s.next_task_fails = Some("clone failed: no space".into()));
     let p = provider_for(&pve);
 
-    let e = p.create(&request("a-session", 1)).unwrap_err();
+    let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
     assert!(e.to_string().contains("no space"), "{e}");
     assert!(e.to_string().contains("nothing was left behind"), "{e}");
     assert!(
@@ -1555,7 +1578,7 @@ fn a_clone_timeout_names_the_possible_orphan() {
     pve.with_state(|s| s.tasks_never_finish = true);
     let p = provider_for(&pve);
 
-    let e = p.create(&request("a-session", 1)).unwrap_err();
+    let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
     assert!(
         e.to_string().contains("no expiry tag yet"),
         "the one untagged window must not be papered over: {e}"
@@ -1572,7 +1595,7 @@ fn a_blinking_api_does_not_fail_a_running_task() {
     pve.flake_next(2);
     let p = provider_for(&pve);
 
-    p.create(&request("a-session", 1))
+    p.create(&request("a-session", 1), &Unwatched)
         .expect("two blinks inside the deadline are absorbed");
 }
 
@@ -1617,7 +1640,7 @@ fn room_is_checked_against_the_storage_that_is_actually_short() {
     pve.storage_named_has("some-storage", 10 * 1024 * 1024 * 1024);
     let p = provider_for(&pve);
 
-    let e = p.create(&request("a-session", 1)).unwrap_err();
+    let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
     let msg = e.to_string();
     assert!(msg.contains("some-storage"), "{msg}");
     assert!(
@@ -1719,7 +1742,7 @@ fn a_double_failure_names_the_machine_to_destroy_by_hand() {
     });
     let p = provider_for(&pve);
 
-    let e = p.create(&request("a-session", 1)).unwrap_err();
+    let e = p.create(&request("a-session", 1), &Unwatched).unwrap_err();
     let msg = e.to_string();
     assert!(msg.contains("by hand"), "{msg}");
     assert!(
@@ -1741,7 +1764,9 @@ fn a_v6_only_guest_still_yields_its_address() {
         ]));
     });
     let p = provider_for(&pve);
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     p.start(&m).expect("start");
     let a = p.address(&m).expect("query").expect("an address");
     assert_eq!(
@@ -1821,7 +1846,9 @@ fn a_stopped_machine_has_no_address_yet_rather_than_an_error() {
     // the caller's wait loop.
     let pve = pve_with_template();
     let p = provider_for(&pve);
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     // Created and never started.
     assert_eq!(p.address(&m).expect("not an error"), None);
 }
@@ -1836,7 +1863,9 @@ fn a_stopped_machine_has_no_address_yet_rather_than_an_error() {
 fn renewing_a_gone_machine_says_gone_not_permission_denied() {
     let pve = pve_with_template();
     let p = provider_for(&pve);
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     pve.collect(m.as_str());
     let e = p.set_expiry(&m, at(2_000_000_000)).unwrap_err();
     assert!(
@@ -1850,7 +1879,9 @@ fn renewing_a_gone_machine_says_gone_not_permission_denied() {
 fn starting_or_stopping_a_gone_machine_says_gone() {
     let pve = pve_with_template();
     let p = provider_for(&pve);
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     pve.collect(m.as_str());
     for (what, e) in [
         ("start", p.start(&m).unwrap_err()),
@@ -1870,7 +1901,9 @@ fn a_machine_that_exists_still_renews_and_starts() {
     // problem, and a healthy machine still works.
     let pve = pve_with_template();
     let p = provider_for(&pve);
-    let m = p.create(&request("a-session", 1)).expect("create");
+    let m = p
+        .create(&request("a-session", 1), &Unwatched)
+        .expect("create");
     p.set_expiry(&m, at(2_000_000_000)).expect("renew works");
     p.start(&m).expect("start works");
     pve.with_state(|s| s.unauthorized = true);
@@ -2231,7 +2264,7 @@ fn an_expired_machine_inside_the_window_is_the_sweepers_to_take() {
 fn the_clone_is_told_which_storage_was_chosen() {
     let pve = pve_with_template();
     let p = provider_for(&pve);
-    p.create(&request("a-session", 1_700_000_000))
+    p.create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect("create");
 
     let clone = pve
@@ -2259,7 +2292,7 @@ fn the_session_disk_lands_on_the_chosen_storage() {
     let p = provider_for(&pve);
     let mut req = request("a-session", 1_700_000_000);
     req.data_disk_gb = Some(8);
-    let m = p.create(&req).expect("create");
+    let m = p.create(&req, &Unwatched).expect("create");
 
     let disks = pve.attached_disks(m.as_str());
     let spec = disks.get("virtio1").map(String::as_str).unwrap_or_default();
@@ -2286,7 +2319,7 @@ fn a_storage_the_cluster_does_not_offer_is_refused_by_name() {
     p.set_poll_interval(Duration::from_millis(5));
 
     let e = p
-        .create(&request("a-session", 1_700_000_000))
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect_err("refuses");
     assert!(e.to_string().contains("not-a-storage"), "{e}");
 
@@ -2311,7 +2344,7 @@ fn a_machine_is_addressed_on_the_node_that_holds_it() {
     let pve = pve_with_template();
     let p = provider_for(&pve);
     let m = p
-        .create(&request("a-session", 1_700_000_000))
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect("create");
 
     // The stand-in cluster reports one node, so every per-machine path must
@@ -2373,7 +2406,7 @@ fn a_session_too_big_for_the_configured_node_is_placed_on_the_other_one() {
 
     let mut req = request("a-session", 1_700_000_000);
     req.data_disk_gb = Some(64);
-    let m = p.create(&req).expect("the roomy node takes it");
+    let m = p.create(&req, &Unwatched).expect("the roomy node takes it");
 
     let clone = pve
         .calls()
@@ -2425,7 +2458,7 @@ fn a_machine_placed_elsewhere_is_still_found_by_later_calls() {
 
     let mut req = request("a-session", 1_700_000_000);
     req.data_disk_gb = Some(64);
-    let m = p.create(&req).expect("create");
+    let m = p.create(&req, &Unwatched).expect("create");
 
     p.stop(&m).expect("stop reaches it");
     p.destroy(&m).expect("destroy reaches it");
@@ -2585,7 +2618,8 @@ fn a_node_without_memory_for_the_session_does_not_get_it() {
 
     let mut req = request("a-session", 1_700_000_000);
     req.ram_gb = Some(16);
-    p.create(&req).expect("the node with memory takes it");
+    p.create(&req, &Unwatched)
+        .expect("the node with memory takes it");
 
     let clone = pve
         .calls()
@@ -2649,7 +2683,7 @@ fn among_nodes_that_all_fit_the_least_loaded_is_chosen() {
 
     let mut req = request("a-session", 1_700_000_000);
     req.ram_gb = Some(4);
-    p.create(&req).expect("create");
+    p.create(&req, &Unwatched).expect("create");
 
     let clone = pve
         .calls()
@@ -2681,7 +2715,7 @@ fn a_machine_the_listing_omits_is_addressed_on_the_configured_node() {
     pve.add_node("othernode", "other-storage", 4096 * 1024 * 1024 * 1024);
     let p = provider_for(&pve);
     let m = p
-        .create(&request("a-session", 1_700_000_000))
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect("create");
 
     // Now the listing stops showing it, exactly as a leftover configuration
@@ -2746,7 +2780,7 @@ fn a_clone_whose_task_cannot_be_read_is_not_destroyed() {
 
     let before = pve.calls().len();
     let e = p
-        .create(&request("a-session", 1_700_000_000))
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
         .expect_err("the task cannot be read");
 
     // THE OUTCOME IS NAMED AS UNKNOWN, not as a failure, AND IT NAMES THE
@@ -2781,5 +2815,144 @@ fn a_clone_whose_task_cannot_be_read_is_not_destroyed() {
     assert!(
         destroys.is_empty(),
         "a destroy was sent for a machine whose outcome was never read: {destroys:?}"
+    );
+}
+
+// --- the record before the clone (issue #35, the 2026-12-31 shape) ----------
+//
+// A process that dies inside the clone runs no error path, so the only record
+// of the machine it was making is one written BEFORE the clone was asked for.
+// The provider has no store to write it to; it says which identifier it is
+// about to use, and the ORDER of that against the clone request is the whole
+// property. A claim made after the clone is a record made after the death.
+
+/// Remembers every claim and release, and at each claim notes whether the
+/// stand-in had yet been asked for a clone.
+struct Ledger<'a> {
+    pve: &'a MockPve,
+    claimed: std::cell::RefCell<Vec<(String, bool)>>,
+    released: std::cell::RefCell<Vec<String>>,
+    refuse: bool,
+}
+
+impl reaper_core::provider::CreateWatch for Ledger<'_> {
+    fn claimed(&self, machine: &MachineRef) -> reaper_core::provider::Result<()> {
+        let clone_already_asked = self.pve.paths().iter().any(|p| p.ends_with("/clone"));
+        self.claimed
+            .borrow_mut()
+            .push((machine.as_str().to_string(), clone_already_asked));
+        if self.refuse {
+            return Err(ProviderError::Refused("the store is read-only".into()));
+        }
+        Ok(())
+    }
+
+    fn released(&self, machine: &MachineRef) {
+        self.released
+            .borrow_mut()
+            .push(machine.as_str().to_string());
+    }
+}
+
+fn ledger(pve: &MockPve, refuse: bool) -> Ledger<'_> {
+    Ledger {
+        pve,
+        claimed: Default::default(),
+        released: Default::default(),
+        refuse,
+    }
+}
+
+#[test]
+fn the_identifier_is_claimed_before_the_clone_is_asked_for() {
+    let pve = pve_with_template();
+    let p = provider_for(&pve);
+    let w = ledger(&pve, false);
+    let m = p
+        .create(&request("a-session", 1_700_000_000), &w)
+        .expect("create");
+
+    let claimed = w.claimed.borrow();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "one identifier, claimed once: {claimed:?}"
+    );
+    assert_eq!(
+        claimed[0].0,
+        m.as_str(),
+        "the claim names the machine that was then made"
+    );
+    assert!(
+        !claimed[0].1,
+        "the claim must come BEFORE the clone is asked for: a claim after it is a \
+         record written after the death it exists to survive"
+    );
+    assert!(w.released.borrow().is_empty(), "nothing was stepped over");
+}
+
+#[test]
+fn a_claim_that_cannot_be_recorded_stops_the_create_before_anything_exists() {
+    let pve = pve_with_template();
+    let p = provider_for(&pve);
+    let w = ledger(&pve, true);
+    let e = p
+        .create(&request("a-session", 1_700_000_000), &w)
+        .expect_err("the record could not be written");
+
+    assert!(
+        e.to_string().contains("read-only"),
+        "the store's reason travels: {e}"
+    );
+    assert!(
+        !pve.paths().iter().any(|p| p.ends_with("/clone")),
+        "no clone may be asked for once the record failed -- a machine with no record \
+         is the thing this prevents: {:?}",
+        pve.paths()
+    );
+    assert!(pve.session_machines().is_empty(), "nothing exists");
+}
+
+#[test]
+fn a_collision_releases_the_claim_before_the_next_identifier_is_claimed() {
+    // The leftover from `an_identifier_the_listing_cannot_see_is_stepped_over`,
+    // seen from the record's side: the first identifier was claimed, turned
+    // out to be somebody's, and a record still naming it would aim a later
+    // `down` at that somebody's machine.
+    let pve = pve_with_template();
+    pve.with_state(|s| {
+        s.vms.insert(
+            9001,
+            Vm {
+                name: "a-leftover".into(),
+                pool: POOL.into(),
+                ..Vm::default()
+            },
+        );
+    });
+    pve.hide_from_listing(9001);
+
+    let p = provider_for(&pve);
+    let w = ledger(&pve, false);
+    let m = p
+        .create(&request("a-session", 1_700_000_000), &w)
+        .expect("stepped over");
+    assert_eq!(m.as_str(), "9002");
+
+    let claimed: Vec<String> = w
+        .claimed
+        .borrow()
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(
+        claimed,
+        vec!["9001".to_string(), "9002".to_string()],
+        "every attempt is claimed before it is made"
+    );
+    assert_eq!(
+        *w.released.borrow(),
+        vec!["9001".to_string()],
+        "the collided identifier is released, and only that one"
     );
 }

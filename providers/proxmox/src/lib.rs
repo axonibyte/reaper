@@ -594,7 +594,11 @@ impl Provider for Proxmox {
         )))
     }
 
-    fn create(&self, req: &CreateRequest) -> Result<MachineRef> {
+    fn create(
+        &self,
+        req: &CreateRequest,
+        watch: &dyn reaper_core::provider::CreateWatch,
+    ) -> Result<MachineRef> {
         // The template is an identifier too, and cloning *from* outside the
         // permitted range is just as wrong as cloning into it.
         let template = self
@@ -640,6 +644,13 @@ impl Provider for Proxmox {
             let id = self.free_id_avoiding(&spoken_for)?;
             let machine = MachineRef::new(id.to_string());
 
+            // THE RECORD BEFORE THE CLONE. Whoever is watching writes this
+            // identifier down now, while nothing exists under it; if they
+            // cannot, the create stops here rather than making a machine
+            // nobody could find. A death inside the clone below runs no
+            // error path, so this is the only line that reaches `down`.
+            watch.claimed(&machine)?;
+
             // pool is always sent. The credential can allocate nowhere else, and
             // omitting it produces a permission error that reads like a bug.
             // THE CHOSEN STORAGE IS SENT, and without it the pair is
@@ -682,6 +693,9 @@ impl Provider for Proxmox {
                          does not show ({e}); trying the next one. That leftover wants a \
                          human eventually -- nothing here will ever collect it"
                     );
+                    // And the record that named it goes: it would aim a
+                    // later `down` at that somebody's machine.
+                    watch.released(&machine);
                     spoken_for.push(id);
                     if spoken_for.len() >= MAX_ID_COLLISIONS {
                         return Err(ProviderError::Refused(format!(
