@@ -3268,8 +3268,11 @@ fn the_doctor_names_the_clone_mode_each_template_gets() {
     let pve = pve_with_template();
     pve.storage_is(crate::mock::STORAGE, "lvmthin");
     let p = provider_placed_on(&pve, crate::mock::STORAGE);
+    // A guest name that names no system: the guest seam guard reads this
+    // file, and an operating system's name in a provider module is exactly
+    // the leak it exists to catch.
     let guests = vec![RegisteredGuest {
-        name: "ubuntu".into(),
+        name: "stub-guest".into(),
         template: "9000".into(),
     }];
     let findings = p.diagnose(&guests);
@@ -3279,7 +3282,7 @@ fn the_doctor_names_the_clone_mode_each_template_gets() {
         .expect("a clone line per guest");
     assert_eq!(line.health, Health::Ok);
     assert!(
-        line.detail.contains("ubuntu") && line.detail.contains("link"),
+        line.detail.contains("stub-guest") && line.detail.contains("link"),
         "{}",
         line.detail
     );
