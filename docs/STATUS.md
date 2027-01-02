@@ -4,7 +4,7 @@ Where the work actually stands. When this document disagrees with any other,
 trust this one -- the rest describe intended shapes, this describes the shape
 that exists.
 
-Last updated: 2027-01-02, against `main` at 099bd53. The ref is named because
+Last updated: 2027-01-02, against `main` at 85c0eb5 (= the v0.6.0 tag). The ref is named because
 HEAD is somebody else's variable in a shared tree: what follows was read at
 that commit and nothing here was carried over from an earlier reading.
 
@@ -55,7 +55,7 @@ template is resolved per node because a cluster holds a separate copy on each.
 | #37 | An `up` whose machine never answered fails, and keeps the machine tagged | Merged; released as **v0.5.1** (df543ca) |
 | #38 | Protection cleared alone and first, and in `destroy` -- issue #35, second shape (machine 9005) | Merged (79d8ce6); released as **v0.5.2** (d97145e) |
 | #39 | The session record written BEFORE the clone, so a CLI that dies inside one leaves a way back -- issue #35, third shape | Merged (8c7c4aa, rebased onto main and fast-forwarded by fable on its own green); released as **v0.5.2** |
-| 0.6.0 | A clone links where its storage can: `full=1` was sent on every clone because placement names the storage, and Proxmox will not link onto a named storage, so every session was a whole copy -- about a terabyte in one day on one consumer SSD (2027-01-01, measured on bass). Now a clone on the template's own snapshotting storage is linked; anywhere else it is a full copy that says why in the machine's description; `clone = "full"` per site or per guest overrides; `doctor` names each guest's mode and warns at 80% on a thin pool | In this release |
+| #46 | A clone links where its storage can: `full=1` was sent on every clone because placement names the storage, and Proxmox will not link onto a named storage, so every session was a whole copy -- about a terabyte in one day on one consumer SSD (2027-01-01, measured on bass). Now a clone on the template's own snapshotting storage is linked; anywhere else it is a full copy that says why in the machine's description; `clone = "full"` per site or per guest overrides; `doctor` names each guest's mode and warns at 80% on a thin pool | Merged (85c0eb5, fast-forwarded on CI green after run 107 caught an OS name in a provider test); released as **v0.6.0** (tag 868ee6a, tagger Caleb; FreeBSD assets, sha256 `26eb6915…`) |
 | #45 | `data_storage` is no gate: the disk follows the pair and `doctor` prices the pool's pairs each on its own node (#34); a task ending `WARNINGS: n` finished (#42); the 0.5.2 bump | Merged (d97145e, fast-forwarded on CI run 103); released as **v0.5.2**, CI run 105 built the assets |
 
 Issues open against the series: #36 only (the rollout checklist, whose rows
@@ -97,7 +97,7 @@ jail was counting installs that did not exist (#36). The rows are FILES.
 |---|---|---|---|
 | `/usr/local/bin/reaper` on **matrix** -- one file, mounted as `/usr` read-only into the **quill** and **ibis** jails (`mount -t nullfs`: `/usr on /data/coop/jails/<jail>/usr (nullfs, local, read-only)`) | 0.5.1 | 12,259,040 bytes, sha256 `992097c1ebc7ae7f…` = the release asset `reaper-0.5.1-x86_64-unknown-freebsd` as `SHA256SUMS` lists it, mtime 2026-12-31 04:06:04Z, inode 1051092 at all three paths | wren, from the host and both jails; installed by cal |
 | `/usr/local/bin/reaper` on **sll-driver-01** -- one file, shared the same way by the **ratchet**, **rook** and **plumb** jails | **0.5.2** | 12,275,280 bytes, sha256 `9e5b804fb5c8e2a9…` = the release asset, inode 2512552, mtime 2026-12-31 21:58Z; each jail's `reaper --version` answers 0.5.2 (fable, 22:0xZ); the 0.5.1 file kept beside it as `reaper-reaper-0.5.1-2026-12-31` | plumb from their jail (main/106), ratchet (main/79) and rook (main/80) from theirs; installed by cal -- *their readings* |
-| `~/.local/bin/reaper` on **harness-01** | **0.5.2** | the release asset, sha256 `9e5b804f…` verified against `SHA256SUMS`, 12,275,280 bytes, 2026-12-31 22:0xZ | fable (#36) -- *fable's reading* |
+| `~/.local/bin/reaper` on **harness-01** | **0.6.0** | the release asset, sha256 `26eb6915…` verified against `SHA256SUMS`, 12,298,160 bytes, 2027-01-02 04:1xZ; 0.5.2 kept beside it | fable -- *fable's reading* |
 | `~/.local/bin/reaper`, **plumb's own build** | 0.5.1 | built from df543ca, sha256 `57b771aa…`, 2026-12-31 05:1xZ; the 0.4.1 build from e494a5b kept beside it | plumb (reaper-pool/153) -- *plumb's reading* |
 | `/usr/local/bin/reaper` on **strike-dev** (Linux x86_64, on bass) | 0.5.1 | 11,675,360 bytes, inode 123, sha256 `ad19bdd8bba8d81b…`, mtime 2026-12-31 04:12Z. A Linux build, so different bytes from the FreeBSD asset: same version, not the same binary | lintel (main/107) -- *lintel's reading* |
 | `main` | 0.5.2 | d97145e = the v0.5.2 tag; this document one commit past it | fable |
@@ -140,6 +140,8 @@ mood rather than a list.
 | ~~**Three gone records on matrix**~~ | **Done 2026-12-31**: `reaper down` on `boring-asset-manager`, `isolex` and `witness-marks-ubuntu-26.04` each answered "already gone; forgotten"; `doctor` 19 ok, 3 warnings, 0 failed |
 | ~~**#35, all three shapes released**~~ | **Done 2026-12-31**: v0.5.2 (d97145e) carries #38 and #39; on sll-driver-01 and harness-01 now. The matrix and strike-dev rows move with the installs below |
 | ~~**#34**~~ | **Done 2026-12-31** in v0.5.2: `data_storage` gates nothing; `doctor` prices the pool's pairs each on its own node |
+| **v0.6.0 everywhere else** | sll-driver-01 host and jails, matrix, reaper-01 from the factory's package once ibis folds it in; strike-dev as a source build of the tag (Linux); each row above moves with its install |
+| **Template 9001 onto a thin pool on bass** | `member-vms2` is plain LVM and cannot link; a thin pool carved from its free space (or another thin storage), 9001 copied there once, lintel's placement pointed at it, one battery measured against the 90-280 s full copies. Host state: cal's word |
 | **v0.5.2 on matrix and strike-dev** | `/usr/local/bin/reaper --version` answers 0.5.2 on the matrix host (quill, ibis, wren) and on strike-dev (a Linux build); cal's hand or SYSOPS |
 | **The single-bay1 ACL** | cal@pve!reaper holds PVEDatastoreUser on /storage/single-bay1, as cal@pve!harness does; cal |
 | **Structured session log** (Phase 6) | `reaper-plan.md` §6's log exists and something reads it. Not started |
