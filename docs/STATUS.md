@@ -4,7 +4,7 @@ Where the work actually stands. When this document disagrees with any other,
 trust this one -- the rest describe intended shapes, this describes the shape
 that exists.
 
-Last updated: 2027-01-02, against `main` at 85c0eb5 (= the v0.6.0 tag). The ref is named because
+Last updated: 2027-01-02 08:2xZ, against `main` at d2cd099 (one docs commit past the v0.6.0 tag). The ref is named because
 HEAD is somebody else's variable in a shared tree: what follows was read at
 that commit and nothing here was carried over from an earlier reading.
 
@@ -141,7 +141,7 @@ mood rather than a list.
 | ~~**#35, all three shapes released**~~ | **Done 2026-12-31**: v0.5.2 (d97145e) carries #38 and #39; on sll-driver-01 and harness-01 now. The matrix and strike-dev rows move with the installs below |
 | ~~**#34**~~ | **Done 2026-12-31** in v0.5.2: `data_storage` gates nothing; `doctor` prices the pool's pairs each on its own node |
 | **v0.6.0 everywhere else** | sll-driver-01 host and jails, matrix, reaper-01 from the factory's package once ibis folds it in; strike-dev as a source build of the tag (Linux); each row above moves with its install |
-| **Template 9001 onto a thin pool on bass** | `member-vms2` is plain LVM and cannot link; a thin pool carved from its free space (or another thin storage), 9001 copied there once, lintel's placement pointed at it, one battery measured against the 90-280 s full copies. Host state: cal's word |
+| ~~**Template 9001 onto a thin pool on bass**~~ | **Done 2027-01-02**: `member-vms2-thin` (400 GiB lvmthin in the same VG) registered; templates copied as 9031 and 9034 and added to pool `cal/ephemeral`; lintel's battery on linked clones: four sessions created and booted in 91 s together against 90-280 s each as full copies, 471 passed, test time unchanged; the Crucial took 65 GB in eight hours against about 340 GB at the old rate. 9001 and 9004 retire on cal's word |
 | **v0.5.2 on matrix and strike-dev** | `/usr/local/bin/reaper --version` answers 0.5.2 on the matrix host (quill, ibis, wren) and on strike-dev (a Linux build); cal's hand or SYSOPS |
 | **The single-bay1 ACL** | cal@pve!reaper holds PVEDatastoreUser on /storage/single-bay1, as cal@pve!harness does; cal |
 | **Structured session log** (Phase 6) | `reaper-plan.md` §6's log exists and something reads it. Not started |
