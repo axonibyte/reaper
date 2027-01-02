@@ -2,7 +2,9 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reaper_core::provider::{CreateRequest, MachineRef, Provider, ProviderError, Unwatched};
+use reaper_core::provider::{
+    CloneMode, CreateRequest, MachineRef, Provider, ProviderError, Unwatched,
+};
 use serde_json::json;
 
 use super::*;
@@ -37,6 +39,7 @@ fn provider_for(pve: &MockPve) -> Proxmox {
         task_timeout: Duration::from_secs(2),
         sweep_within: Duration::from_secs(900),
         request_timeout: Duration::from_secs(5),
+        clone_mode: CloneMode::Auto,
     };
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
     p.set_poll_interval(Duration::from_millis(5));
@@ -70,6 +73,7 @@ fn request(name: &str, expires: u64) -> CreateRequest {
         ram_gb: Some(8),
         data_disk_gb: Some(64),
         expires_at: at(expires),
+        clone_mode: CloneMode::Auto,
     }
 }
 
@@ -1080,6 +1084,7 @@ fn a_disk_with_no_data_storage_goes_on_the_chosen_pairs_storage() {
         task_timeout: Duration::from_secs(2),
         sweep_within: Duration::from_secs(900),
         request_timeout: Duration::from_secs(5),
+        clone_mode: CloneMode::Auto,
     };
     config.data_storage = None;
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).unwrap();
@@ -1549,6 +1554,7 @@ fn a_refusal_before_the_clone_creates_nothing() {
         task_timeout: Duration::from_secs(2),
         sweep_within: Duration::from_secs(900),
         request_timeout: Duration::from_secs(5),
+        clone_mode: CloneMode::Auto,
     };
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).unwrap();
     p.set_poll_interval(Duration::from_millis(5));
@@ -1735,6 +1741,7 @@ fn a_wrong_token_is_refused_by_the_stand_in() {
         task_timeout: Duration::from_secs(2),
         sweep_within: Duration::from_secs(900),
         request_timeout: Duration::from_secs(5),
+        clone_mode: CloneMode::Auto,
     };
     config.data_storage = Some("some-storage".to_string());
     let p = Proxmox::with_token(config, "someone@realm!test=WRONG".into()).unwrap();
@@ -2096,6 +2103,7 @@ fn a_pool_node_that_does_not_offer_a_storage_is_named_rather_than_skipped() {
         task_timeout: Duration::from_secs(2),
         sweep_within: Duration::from_secs(900),
         request_timeout: Duration::from_secs(5),
+        clone_mode: CloneMode::Auto,
     };
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
     p.set_poll_interval(Duration::from_millis(5));
@@ -2157,6 +2165,7 @@ fn a_pool_node_short_of_room_fails_the_diagnosis_too() {
         task_timeout: Duration::from_secs(2),
         sweep_within: Duration::from_secs(900),
         request_timeout: Duration::from_secs(5),
+        clone_mode: CloneMode::Auto,
     };
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
     p.set_poll_interval(Duration::from_millis(5));
@@ -3003,6 +3012,7 @@ fn provider_without_data_storage(pve: &MockPve) -> Proxmox {
         task_timeout: Duration::from_secs(2),
         sweep_within: Duration::from_secs(900),
         request_timeout: Duration::from_secs(5),
+        clone_mode: CloneMode::Auto,
     };
     let mut p = Proxmox::with_token(config, "someone@realm!test=secret".into()).expect("provider");
     p.set_poll_interval(Duration::from_millis(5));
@@ -3112,4 +3122,176 @@ fn doctor_does_not_price_data_storage_on_nodes_that_never_offered_it() {
             .any(|x| x.detail.contains("other-storage on othernode")),
         "the other pair is priced on its own node: {f:?}"
     );
+}
+
+// --- clone mode: linked where the storage can, a full copy where it cannot --
+//
+// Found live on 2027-01-01: every clone was a full 8 GiB copy, because the
+// form always carried full=1 and a storage name, and Proxmox will not link a
+// clone onto a named storage. A bug hunt of a dozen batteries wrote about a
+// terabyte to one consumer SSD in a day. The remedy is to ask for a linked
+// clone exactly when Proxmox can grant one: the chosen pair IS the storage
+// every disk of the template lives on, and that storage can snapshot.
+
+fn provider_placed_on(pve: &MockPve, storage: &str) -> Proxmox {
+    let mut p = provider_for(pve);
+    p.config.placement = vec![crate::placement::Selector::Pair(crate::placement::Pair {
+        node: NODE.to_string(),
+        storage: storage.to_string(),
+    })];
+    p
+}
+
+#[test]
+fn a_clone_links_when_the_pair_is_the_templates_own_thin_storage() {
+    let pve = pve_with_template();
+    pve.storage_is(crate::mock::STORAGE, "lvmthin");
+    let p = provider_placed_on(&pve, crate::mock::STORAGE);
+    let m = p
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
+        .expect("create");
+    let vm = pve.vm(m.as_str().parse().unwrap()).unwrap();
+    assert_eq!(vm.full_clone, Some(false), "must ask for a linked clone");
+    assert_eq!(vm.linked_from, Some(9000));
+    assert_eq!(
+        vm.boot_storage.as_deref(),
+        Some(crate::mock::STORAGE),
+        "a linked clone stays on the template's storage"
+    );
+    let d = vm.description.unwrap_or_default();
+    assert!(
+        d.contains("linked") && d.contains("9000") && d.contains("lvmthin"),
+        "the machine says how it was made: {d}"
+    );
+}
+
+#[test]
+fn a_template_on_plain_lvm_is_copied_in_full_and_says_why() {
+    let pve = pve_with_template();
+    // No type named: plain lvm, the cluster this tool was built against.
+    let p = provider_placed_on(&pve, crate::mock::STORAGE);
+    let m = p
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
+        .expect("create");
+    let vm = pve.vm(m.as_str().parse().unwrap()).unwrap();
+    assert_eq!(vm.full_clone, Some(true));
+    assert_eq!(vm.linked_from, None);
+    let d = vm.description.unwrap_or_default();
+    assert!(
+        d.contains("full copy") && d.contains("lvm") && d.contains("cannot link"),
+        "{d}"
+    );
+}
+
+#[test]
+fn a_pair_that_is_not_the_templates_storage_is_copied_in_full() {
+    let pve = pve_with_template();
+    pve.storage_is(crate::mock::STORAGE, "lvmthin");
+    pve.storage_is("some-storage", "lvmthin");
+    // The default harness pair: thin, but not where the template's disk lives.
+    let p = provider_for(&pve);
+    let m = p
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
+        .expect("create");
+    let vm = pve.vm(m.as_str().parse().unwrap()).unwrap();
+    assert_eq!(
+        vm.full_clone,
+        Some(true),
+        "a clone onto another storage can only be a copy"
+    );
+    assert_eq!(
+        vm.boot_storage.as_deref(),
+        Some("some-storage"),
+        "and it lands where the chooser said"
+    );
+    let d = vm.description.unwrap_or_default();
+    assert!(
+        d.contains("full copy") && d.contains("some-storage") && d.contains(crate::mock::STORAGE),
+        "{d}"
+    );
+}
+
+#[test]
+fn clone_full_in_the_site_config_overrides_linking() {
+    let pve = pve_with_template();
+    pve.storage_is(crate::mock::STORAGE, "lvmthin");
+    let mut p = provider_placed_on(&pve, crate::mock::STORAGE);
+    p.config.clone_mode = CloneMode::Full;
+    let m = p
+        .create(&request("a-session", 1_700_000_000), &Unwatched)
+        .expect("create");
+    let vm = pve.vm(m.as_str().parse().unwrap()).unwrap();
+    assert_eq!(vm.full_clone, Some(true));
+    assert!(vm
+        .description
+        .unwrap_or_default()
+        .contains("clone = \"full\""));
+}
+
+#[test]
+fn clone_full_on_the_request_overrides_linking_for_that_guest() {
+    let pve = pve_with_template();
+    pve.storage_is(crate::mock::STORAGE, "lvmthin");
+    let p = provider_placed_on(&pve, crate::mock::STORAGE);
+    let mut req = request("a-session", 1_700_000_000);
+    req.clone_mode = CloneMode::Full;
+    let m = p.create(&req, &Unwatched).expect("create");
+    let vm = pve.vm(m.as_str().parse().unwrap()).unwrap();
+    assert_eq!(vm.full_clone, Some(true));
+    assert!(vm
+        .description
+        .unwrap_or_default()
+        .contains("guest asked for a full copy"));
+}
+
+#[test]
+fn the_doctor_warns_when_a_thin_pool_is_nearly_full() {
+    let pve = pve_with_template();
+    pve.storage_is("some-storage", "lvmthin");
+    pve.storage_named_has("some-storage", 40 << 30);
+    pve.storage_fill("some-storage", 200 << 30, 170 << 30); // 85 percent
+    let p = provider_for(&pve);
+    let findings = p.diagnose(&[]);
+    let warn = findings
+        .iter()
+        .find(|f| f.label == "storage" && f.detail.contains("85%"));
+    assert!(warn.is_some(), "no fill warning in {findings:?}");
+    assert_eq!(warn.unwrap().health, Health::Warn);
+    assert!(
+        warn.unwrap().detail.contains("read-only"),
+        "says what a full thin pool does"
+    );
+}
+
+#[test]
+fn the_doctor_names_the_clone_mode_each_template_gets() {
+    let pve = pve_with_template();
+    pve.storage_is(crate::mock::STORAGE, "lvmthin");
+    let p = provider_placed_on(&pve, crate::mock::STORAGE);
+    let guests = vec![RegisteredGuest {
+        name: "ubuntu".into(),
+        template: "9000".into(),
+    }];
+    let findings = p.diagnose(&guests);
+    let line = findings
+        .iter()
+        .find(|f| f.label == "clone")
+        .expect("a clone line per guest");
+    assert_eq!(line.health, Health::Ok);
+    assert!(
+        line.detail.contains("ubuntu") && line.detail.contains("link"),
+        "{}",
+        line.detail
+    );
+
+    // And on plain lvm the same line says every session is a copy, as a warning.
+    let pve2 = pve_with_template();
+    let p2 = provider_placed_on(&pve2, crate::mock::STORAGE);
+    let f2 = p2.diagnose(&guests);
+    let line2 = f2
+        .iter()
+        .find(|f| f.label == "clone")
+        .expect("a clone line");
+    assert_eq!(line2.health, Health::Warn);
+    assert!(line2.detail.contains("full copy"), "{}", line2.detail);
 }

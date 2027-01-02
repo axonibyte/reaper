@@ -66,6 +66,39 @@ pub struct CreateRequest {
     /// provider's API allows. That window is the design's one unrecoverable
     /// state: a machine nothing will ever collect.
     pub expires_at: SystemTime,
+    /// Whether this guest may be a linked clone where the provider's storage
+    /// allows one, or must always be a whole copy of its template.
+    pub clone_mode: CloneMode,
+}
+
+/// How a machine is made from its template.
+///
+/// `Auto` links where the storage can (the chosen place is the template's
+/// own storage and that storage snapshots), because a linked clone costs
+/// seconds and almost no bytes where a full copy of the same template cost
+/// minutes and every byte -- measured at about a terabyte in one day on one
+/// consumer SSD, 2027-01-01. `Full` is the override for the cases a copy is
+/// right: a session meant to outlive template churn, a tenant measuring
+/// disk behavior, or a thin pool running near its edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloneMode {
+    #[default]
+    Auto,
+    Full,
+}
+
+impl CloneMode {
+    /// From the word a configuration file uses.
+    pub fn parse(word: &str) -> std::result::Result<CloneMode, String> {
+        match word {
+            "auto" => Ok(CloneMode::Auto),
+            "full" => Ok(CloneMode::Full),
+            other => Err(format!(
+                "clone = {other:?} is not a clone mode; write \"auto\" (link where the \
+                 storage can) or \"full\" (always a whole copy)"
+            )),
+        }
+    }
 }
 
 /// Told which identifier a create is ABOUT TO act on, before it acts.

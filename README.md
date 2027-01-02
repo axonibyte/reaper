@@ -200,6 +200,7 @@ ssh_key            = "~/.config/reaper/session-key"
 
 [guests."ubuntu-26.04"]       # the name tenants ask for
 template = "9001"             # opaque; the provider reads it
+                              # clone = "full" here makes this guest's sessions whole copies
 
 [proxmox]
 api          = "https://node.example:8006"
@@ -209,6 +210,7 @@ id_range     = [9000, 9099]
 token_file   = "~/.config/reaper/token"
 data_storage = "some-storage"  # where each session's blank pool disk is made
 min_free_gb  = 10              # room to leave after a session takes its share
+clone        = "auto"          # link where the storage can, copy where it cannot; "full" to always copy
 tls          = "ca-file"       # webpki | ca-file | insecure
 ca_file      = "~/.config/reaper/node-ca.pem"
 ```

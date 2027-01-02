@@ -71,6 +71,11 @@ impl std::error::Error for ConfigError {}
 pub struct GuestEntry {
     /// Opaque to the core.
     pub template: String,
+    /// `"full"` to make every session of this guest a whole copy of its
+    /// template even where the provider could link one; absent or `"auto"`
+    /// leaves the choice to the provider's storage. See `CloneMode`.
+    #[serde(default)]
+    pub clone: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +150,17 @@ impl Config {
     /// trip to discover.
     pub fn template_for(&self, guest: &str) -> Option<&str> {
         self.guests.get(guest).map(|g| g.template.as_str())
+    }
+
+    /// How sessions of this guest are made from their template: the guest's
+    /// own word if it wrote one, `Auto` otherwise. An unknown guest is `Auto`
+    /// too; `template_for` is where an unknown guest is refused.
+    pub fn clone_mode_for(&self, guest: &str) -> Result<crate::provider::CloneMode, String> {
+        match self.guests.get(guest).and_then(|g| g.clone.as_deref()) {
+            None => Ok(crate::provider::CloneMode::Auto),
+            Some(word) => crate::provider::CloneMode::parse(word)
+                .map_err(|e| format!("[guests.{guest}]: {e}")),
+        }
     }
 
     pub fn guest_names(&self) -> Vec<&str> {

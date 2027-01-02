@@ -419,6 +419,7 @@ pub fn up(
             // is the tenant's knowledge, not the sysadmin's.
             data_disk_gb: Some(g.resources.disk_gb.unwrap_or(cfg.session.default_disk_gb)),
             expires_at: created_at + cfg.session.ready_grace,
+            clone_mode: cfg.clone_mode_for(&g.name)?,
         };
         // One record shape for every way the create can end, and the watch
         // writes the first of them BEFORE the clone begins.
@@ -2725,6 +2726,7 @@ fn run_canary(r: &mut Report, cfg: &Config, provider: &dyn Provider, within: Dur
             ram_gb: None,
             data_disk_gb: None,
             expires_at: born_expired,
+            clone_mode: reaper_core::provider::CloneMode::Auto,
         },
         &Unwatched,
     ) {

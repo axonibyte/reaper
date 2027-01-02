@@ -24,7 +24,7 @@ use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
 use reaper_core::provider::{
-    CreateRequest, Finding, Health, MachineRef, MachineSummary, Provider, ProviderError,
+    CloneMode, CreateRequest, Finding, Health, MachineRef, MachineSummary, Provider, ProviderError,
     RegisteredGuest, Result,
 };
 use serde_json::Value;
@@ -243,7 +243,11 @@ impl Proxmox {
     /// rank what survives by node load and take the least loaded. Disk is a
     /// hard stop and load is a preference, and neither stands in for the
     /// other.
-    fn choose(&self, template: u32, req: &CreateRequest) -> Result<(placement::Pair, u32)> {
+    fn choose(
+        &self,
+        template: u32,
+        req: &CreateRequest,
+    ) -> Result<(placement::Pair, u32, Linkage)> {
         let data_disk_gb = req.data_disk_gb;
         // THE GUEST LISTING IS READ ONCE, UP FRONT, because two questions
         // need it: which identifier the template has on each node, and how
@@ -353,7 +357,54 @@ impl Proxmox {
         let on_node = map
             .resolve(&template.to_string(), &chosen.node)
             .map_err(ProviderError::Refused)?;
-        Ok((chosen, on_node))
+
+        // WHAT KIND OF CLONE THE PLACE ALLOWS. Proxmox links a clone only
+        // onto the template's own storage, and only where that storage can
+        // snapshot; both facts are in hand here -- the storage listing has
+        // the type, the template's config has its disks -- so the decision
+        // is made where the place is chosen and not guessed at the form.
+        let pair_type = rows
+            .iter()
+            .find(|r| {
+                r.get("node").and_then(Value::as_str) == Some(chosen.node.as_str())
+                    && r.get("storage").and_then(Value::as_str) == Some(chosen.storage.as_str())
+            })
+            .and_then(|r| r.get("plugintype").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let template_storages = self.template_storages(on_node)?;
+        Ok((
+            chosen,
+            on_node,
+            Linkage {
+                pair_type,
+                template_storages,
+            },
+        ))
+    }
+
+    /// Every storage the template's disks live on (CD-ROMs aside).
+    fn template_storages(&self, template: u32) -> Result<Vec<String>> {
+        let config = self.client.get(&format!(
+            "/nodes/{}/qemu/{template}/config",
+            self.node_of(template)
+        ))?;
+        let mut out: Vec<String> = Vec::new();
+        for (key, value) in config.as_object().into_iter().flatten() {
+            if !is_disk_key(key) {
+                continue;
+            }
+            let Some(spec) = value.as_str() else { continue };
+            if spec.contains("media=cdrom") {
+                continue;
+            }
+            if let Some((storage, _)) = disk_storage_and_size(spec) {
+                if !out.contains(&storage) {
+                    out.push(storage);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Every node's load, as `/cluster/resources?type=node` reports it.
@@ -627,7 +678,8 @@ impl Provider for Proxmox {
         // the template and the requested disk, not on which identifier is
         // chosen, so it is asked once however many identifiers the loop below
         // walks past.
-        let (place, template) = self.choose(template, req)?;
+        let (place, template, link) = self.choose(template, req)?;
+        let verdict = clone_verdict(&link, &place, self.config.clone_mode, req.clone_mode);
 
         // An identifier the cluster listing shows as free can still have a
         // configuration file sitting on a node, and then the clone is refused
@@ -656,13 +708,18 @@ impl Provider for Proxmox {
             // could pick a pair and the machine would land somewhere else
             // entirely -- and the room that was checked would not be the
             // room that was used.
-            let form = vec![
+            // A LINKED CLONE NAMES NEITHER: `full` absent asks Proxmox to
+            // link, and a `storage` on a linked clone is refused by the node,
+            // so the verdict above is what decides the form here.
+            let mut form = vec![
                 ("newid", id.to_string()),
                 ("name", sanitize_name(&req.name)),
                 ("pool", self.config.pool.clone()),
-                ("full", "1".to_string()),
-                ("storage", place.storage.clone()),
             ];
+            if let CloneVerdict::Full(_) = verdict {
+                form.push(("full", "1".to_string()));
+                form.push(("storage", place.storage.clone()));
+            }
             let outcome = self
                 .client
                 .post_form(
@@ -766,7 +823,26 @@ impl Provider for Proxmox {
                 },
             });
         }
-        let mut settings = vec![("tags", tags::encode(req.expires_at))];
+        // THE MACHINE SAYS HOW IT WAS MADE, in the description the web
+        // interface shows, because "linked or copied" is the first question
+        // anyone pricing a storage will ask of it and the clone form is gone.
+        let made = match &verdict {
+            CloneVerdict::Linked => format!(
+                "reaper: linked clone of {template} on {} ({})",
+                place.storage,
+                link.type_name()
+            ),
+            CloneVerdict::Full(why) => format!(
+                "reaper: full copy of {template} onto {} ({}): {why}",
+                place.storage,
+                link.type_name()
+            ),
+        };
+        eprintln!("{made}");
+        let mut settings = vec![
+            ("tags", tags::encode(req.expires_at)),
+            ("description", made),
+        ];
         if let Some(cores) = req.cores {
             settings.push(("cores", cores.to_string()));
         }
@@ -1489,7 +1565,29 @@ impl Provider for Proxmox {
                     .client
                     .get(&format!("/nodes/{node}/storage/{storage}/status"))
                 {
-                    Ok(status) => match status.get("avail").and_then(Value::as_u64) {
+                    Ok(status) => {
+                        // A thin pool that fills takes every volume on it
+                        // read-only at once, sessions and templates alike,
+                        // and nothing in a clone's own figures says it is
+                        // coming. Eighty percent is the line where a person
+                        // should be told, well before the gate above bites.
+                        let ty = status.get("type").and_then(Value::as_str).unwrap_or("");
+                        if linkable(ty) {
+                            if let (Some(total), Some(used)) = (
+                                status.get("total").and_then(Value::as_u64),
+                                status.get("used").and_then(Value::as_u64),
+                            ) {
+                                if total > 0
+                                    && used.saturating_mul(100) / total >= THIN_FILL_WARN_PERCENT
+                                {
+                                    push("storage", Health::Warn, format!(
+                                        "{storage} on {node} is {}% full ({} of {}); a thin pool that fills takes every volume on it read-only, sessions included: thin it or stop placing sessions there",
+                                        used.saturating_mul(100) / total, gib(used), gib(total)
+                                    ));
+                                }
+                            }
+                        }
+                        match status.get("avail").and_then(Value::as_u64) {
                         Some(avail) if avail < floor + template_need => {
                             push("storage", Health::Fail, format!(
                                 "{storage} on {node} has {} free, under the {} floor plus the {} a clone would take: sessions placed there will be refused",
@@ -1503,14 +1601,18 @@ impl Provider for Proxmox {
                         None => push("storage", Health::Warn, format!(
                             "{storage} on {node} answered without a free-space figure; room checks will proceed unchecked against it"
                         )),
-                    },
-                    Err(e) => push("storage", Health::Fail, format!(
-                        "{storage} on {node} did not answer: {e}"
-                    )),
+                    }
+                    }
+                    Err(e) => push(
+                        "storage",
+                        Health::Fail,
+                        format!("{storage} on {node} did not answer: {e}"),
+                    ),
                 }
             }
         }
 
+        self.diagnose_clone_mode(guests, &mut |l, h, d| push(l, h, d));
         self.diagnose_agent_right(guests, &mut |l, h, d| push(l, h, d));
         self.diagnose_tls(&mut |l, h, d| push(l, h, d));
         out
@@ -1532,6 +1634,100 @@ impl Proxmox {
     /// running", and one that may not is told 403. That difference separates
     /// "not allowed to ask" from "nothing to report", which is the same pair
     /// `address` has to tell apart at runtime.
+    /// One line per registered guest: on which of the configured pairs a
+    /// session links, and where every session is a whole copy and why.
+    fn diagnose_clone_mode(
+        &self,
+        guests: &[RegisteredGuest],
+        push: &mut dyn FnMut(&str, Health, String),
+    ) {
+        if guests.is_empty() {
+            return;
+        }
+        let (rows, pool) = match self.client.get("/cluster/resources?type=storage") {
+            Ok(storages) => {
+                let rows = storages.as_array().cloned().unwrap_or_default();
+                let pool = discovery::pairs_from(&storages)
+                    .ok()
+                    .and_then(|found| placement::resolve(&self.config.placement, &found.pairs).ok())
+                    .unwrap_or_default();
+                (rows, pool)
+            }
+            Err(e) => {
+                push(
+                    "clone",
+                    Health::Warn,
+                    format!("skipped: the storage listing did not answer ({e})"),
+                );
+                return;
+            }
+        };
+        for g in guests {
+            let Ok(id) = g.template.parse::<u32>() else {
+                continue;
+            };
+            let storages = match self.template_storages(id) {
+                Ok(s) => s,
+                Err(e) => {
+                    push("clone", Health::Warn, format!(
+                        "guest {}: template {id}'s disks could not be read ({e}); whether its sessions link is unknown", g.name
+                    ));
+                    continue;
+                }
+            };
+            let mut linking: Vec<String> = Vec::new();
+            let mut first_why: Option<String> = None;
+            for pair in &pool {
+                let pair_type = rows
+                    .iter()
+                    .find(|r| {
+                        r.get("node").and_then(Value::as_str) == Some(pair.node.as_str())
+                            && r.get("storage").and_then(Value::as_str)
+                                == Some(pair.storage.as_str())
+                    })
+                    .and_then(|r| r.get("plugintype").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                let link = Linkage {
+                    pair_type,
+                    template_storages: storages.clone(),
+                };
+                match clone_verdict(&link, pair, self.config.clone_mode, CloneMode::Auto) {
+                    CloneVerdict::Linked => linking.push(pair.to_string()),
+                    CloneVerdict::Full(why) => {
+                        first_why.get_or_insert(why);
+                    }
+                }
+            }
+            if linking.is_empty() {
+                push(
+                    "clone",
+                    Health::Warn,
+                    format!(
+                        "guest {}: every session from template {id} is a full copy -- {}",
+                        g.name,
+                        first_why.unwrap_or_else(|| "no configured pair can link it".to_string())
+                    ),
+                );
+            } else {
+                push(
+                    "clone",
+                    Health::Ok,
+                    format!(
+                        "guest {}: sessions from template {id} link on {}{}",
+                        g.name,
+                        linking.join(", "),
+                        if linking.len() < pool.len() {
+                            "; on any other pair they are full copies"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+        }
+    }
+
     fn diagnose_agent_right(
         &self,
         guests: &[RegisteredGuest],
@@ -1788,6 +1984,85 @@ fn is_disk_key(key: &str) -> bool {
 ///
 /// A spec reads `storage:vm-9001-disk-0,iothread=1,size=8G`. A `cdrom` is not a
 /// disk that gets copied, and `none`/`cloudinit` entries have no size at all.
+/// The percentage of a thin pool in use at which the doctor speaks up.
+const THIN_FILL_WARN_PERCENT: u64 = 80;
+
+/// The storage plugin types on which Proxmox can make a linked clone. A
+/// directory-backed qcow2 could too, but only with the right format, and
+/// the gain there is small; it can join when a site has one to measure.
+fn linkable(plugintype: &str) -> bool {
+    matches!(plugintype, "lvmthin" | "zfspool" | "rbd" | "btrfs")
+}
+
+/// What the chooser learned about the place and the template that decides
+/// how a clone can be made there.
+#[derive(Debug, Clone)]
+struct Linkage {
+    /// The chosen storage's plugin type as the cluster listing reports it;
+    /// empty when the listing did not say.
+    pair_type: String,
+    /// Every storage the template's disks live on.
+    template_storages: Vec<String>,
+}
+
+impl Linkage {
+    fn type_name(&self) -> &str {
+        if self.pair_type.is_empty() {
+            "type unknown"
+        } else {
+            &self.pair_type
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CloneVerdict {
+    Linked,
+    /// A whole copy, and the reason in words a person can act on.
+    Full(String),
+}
+
+/// Whether a session made at `place` links to its template or copies it.
+///
+/// The order is the order of authority: the guest's own word, then the
+/// site's, then the facts of the storage. A guest that asked for a copy gets
+/// one however linkable the storage is.
+fn clone_verdict(
+    link: &Linkage,
+    place: &placement::Pair,
+    site: CloneMode,
+    guest: CloneMode,
+) -> CloneVerdict {
+    if guest == CloneMode::Full {
+        return CloneVerdict::Full(
+            "the guest asked for a full copy (clone = \"full\" in its registry entry)".to_string(),
+        );
+    }
+    if site == CloneMode::Full {
+        return CloneVerdict::Full("the site sets clone = \"full\"".to_string());
+    }
+    if link.template_storages.is_empty() {
+        return CloneVerdict::Full(
+            "the template's disks could not be placed on any storage".to_string(),
+        );
+    }
+    if !link.template_storages.iter().all(|s| *s == place.storage) {
+        return CloneVerdict::Full(format!(
+            "the template's disks live on {}, not on {}, and a linked clone cannot leave its template's storage",
+            link.template_storages.join(" and "),
+            place.storage
+        ));
+    }
+    if !linkable(&link.pair_type) {
+        return CloneVerdict::Full(format!(
+            "{} is {} and cannot link a clone",
+            place.storage,
+            link.type_name()
+        ));
+    }
+    CloneVerdict::Linked
+}
+
 fn disk_storage_and_size(spec: &str) -> Option<(String, u64)> {
     if spec.contains("media=cdrom") {
         return None;

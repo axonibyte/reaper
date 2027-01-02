@@ -48,6 +48,7 @@ template = "9001"
 
 [guests."freebsd-15.1"]
 template = "9004"
+clone    = "full"      # optional: every session a whole copy, even where the storage could link one
 
 # The selected provider's own table. reaper carries this through without
 # reading it; what the keys mean is the provider's business.
@@ -64,9 +65,32 @@ task_timeout = "10m"           # how long to wait on a clone or a destroy
 sweep_within = "15m"           # doctor: how long past expiry before the sweeper is presumed absent
 request_timeout = "30s"        # a single API call
 data_bus     = "virtio1"       # which slot it hangs on; templates boot from virtio0
+clone        = "auto"          # auto: link where the chosen storage is the template's own and can snapshot; full: always copy
 tls        = "ca-file"       # webpki | ca-file | insecure
 ca_file    = "~/.config/reaper/node-ca.pem"
 ```
+
+**`clone` is how a session is made from its template.** `auto`, the default,
+asks Proxmox for a *linked* clone exactly when Proxmox can grant one: the chosen
+pair's storage is the storage every disk of the template lives on, and that
+storage can snapshot (`lvmthin`, `zfspool`, `rbd`, `btrfs`). A linked clone
+costs seconds and almost no bytes; a full copy of the same template costs
+minutes and every byte, and on 2027-01-01 a day of them wrote about a terabyte
+to one consumer SSD. Anywhere else -- plain `lvm`, or a pair that is not the
+template's storage -- the clone is a full copy onto the chosen pair, as before.
+`full` makes every session a whole copy regardless; a guest's own `clone =
+"full"` in its registry entry does the same for that guest alone. Each machine's
+description says which it got and why, and `doctor` says, per guest, on which
+pairs sessions link.
+
+A linked clone has two costs a full copy does not. The template cannot be
+deleted or moved while a linked clone of it exists, so a rebuilt template is a
+new identifier and the old one lingers until its last session is gone. And a
+thin pool that fills takes every volume on it read-only at once; `doctor` warns
+at 80 percent, and `min_free_gb` stops new sessions before the edge, but a
+session already running keeps writing. A session meant to outlive template
+churn, a tenant measuring disk behavior, or a pool near full are the cases for
+`full`.
 
 **`placement` is the set of places a session may be created**, written as
 selectors that compose. Omit it and it means exactly where sessions already go: the pair of your

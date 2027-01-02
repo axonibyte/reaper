@@ -51,6 +51,12 @@ pub struct Vm {
     /// stand-in that discarded the field could not tell a provider that
     /// chose a storage from one that ignored its own choice.
     pub boot_storage: Option<String>,
+    /// What the clone request said: `Some(true)` for a full copy, `Some(false)`
+    /// for a linked clone, `None` for a machine that was not cloned here.
+    pub full_clone: Option<bool>,
+    /// The template a linked clone depends on, as Proxmox would record it.
+    pub linked_from: Option<u32>,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +72,7 @@ pub struct Task {
 
 /// One name for the stand-in storage, so the configuration handed out and the
 /// disk specs reported cannot drift apart.
-const STORAGE: &str = "stand-in-storage";
+pub(crate) const STORAGE: &str = "stand-in-storage";
 
 #[derive(Debug, Default)]
 pub struct State {
@@ -147,6 +153,14 @@ pub struct State {
     /// that cannot hold an image is not a placement candidate; the node
     /// matters because a pair is the unit of selection.
     pub storages: Vec<(String, String, String)>,
+    /// Each storage's plugin type as the cluster listing and the status
+    /// route report it; a storage not named here is plain `lvm`, which
+    /// cannot link a clone, so a stand-in that says nothing behaves as the
+    /// plain-LVM cluster this tool was built against.
+    pub storage_types: BTreeMap<String, String>,
+    /// (total, used) for a storage whose status should report fill; absent
+    /// means total equals the free figure and nothing is used.
+    pub storage_fill: BTreeMap<String, (u64, u64)>,
     /// Answer the next N task-status polls with a 502. How a test says "the
     /// API blinked mid-wait" without breaking the operation itself.
     pub flake_next: u32,
@@ -195,6 +209,9 @@ impl Default for Vm {
             extra_disks: BTreeMap::new(),
             diskless: false,
             boot_storage: None,
+            full_clone: None,
+            linked_from: None,
+            description: None,
         }
     }
 }
@@ -405,6 +422,21 @@ task_timeout = "5s"
     }
 
     /// One storage's free space, leaving every other storage on the default.
+    /// Name a storage's plugin type (`lvmthin`, `zfspool`, `lvm`, ...).
+    pub fn storage_is(&self, name: &str, plugintype: &str) {
+        self.with_state(|s| {
+            s.storage_types
+                .insert(name.to_string(), plugintype.to_string());
+        });
+    }
+
+    /// Make a storage's status report `total` bytes with `used` of them taken.
+    pub fn storage_fill(&self, name: &str, total: u64, used: u64) {
+        self.with_state(|s| {
+            s.storage_fill.insert(name.to_string(), (total, used));
+        });
+    }
+
     pub fn storage_named_has(&self, name: &str, bytes: u64) {
         self.state
             .lock()
@@ -725,6 +757,7 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                         "content": content,
                         "status": "available",
                         "shared": 0,
+                        "plugintype": plugintype_of(s, name),
                     });
                     // ZERO MEANS "WILL NOT SAY", NOT "NOTHING LEFT". That is
                     // what `storage_has(0)` means everywhere else here -- the
@@ -779,6 +812,32 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             };
             let form = parse_form(body);
             let newid: u32 = form.get("newid").and_then(|v| v.parse().ok()).unwrap_or(0);
+            // full=1 is a copy; anything else asks Proxmox for a linked clone,
+            // which it grants only on the template's own storage and only
+            // where that storage can snapshot. Messages verbatim from a node.
+            let full = form.get("full").map(|v| v == "1").unwrap_or(false);
+            let source_storage = source
+                .boot_storage
+                .clone()
+                .unwrap_or_else(|| STORAGE.to_string());
+            if !full {
+                if let Some(target) = form.get("storage") {
+                    if *target != source_storage {
+                        return (
+                            500,
+                            json!({"data": Value::Null,
+                            "message": "clone failed: can't clone to different storage for linked clone"}),
+                        );
+                    }
+                }
+                if !linkable(&plugintype_of(s, &source_storage)) {
+                    return (
+                        500,
+                        json!({"data": Value::Null,
+                        "message": "clone failed: Linked clone feature is not supported for drive 'virtio0'"}),
+                    );
+                }
+            }
             if s.vms.contains_key(&newid) {
                 // Verbatim from a live node, including the oddity that the
                 // message names the identifier being created while the URL
@@ -807,9 +866,19 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
                 extra_disks: BTreeMap::new(),
                 // Where the full clone was told to put the disks; absent
                 // means it was not told, and they stay with the source.
-                boot_storage: form.get("storage").cloned().or(source.boot_storage.clone()),
+                // A full clone lands where it was told, or where the source
+                // keeps its disks; a linked clone has no storage of its own
+                // and a node reports the template's.
+                boot_storage: if full {
+                    form.get("storage").cloned().or(source.boot_storage.clone())
+                } else {
+                    Some(source_storage.clone())
+                },
                 // Inherited too: a clone of a diskless template is diskless.
                 diskless: source.diskless,
+                full_clone: Some(full),
+                linked_from: if full { None } else { id.parse().ok() },
+                description: source.description.clone(),
             };
             s.vms.insert(newid, vm);
             let t = new_task(s, addressed_node);
@@ -851,7 +920,12 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             if avail == 0 {
                 return (500, json!({"errors": "storage is not online"}));
             }
-            (200, json!({"data": {"avail": avail, "total": avail}}))
+            let (total, used) = s.storage_fill.get(*storage).copied().unwrap_or((avail, 0));
+            (
+                200,
+                json!({"data": {"avail": avail, "total": total, "used": used,
+                                  "type": plugintype_of(s, storage)}}),
+            )
         }
 
         ("PUT", ["nodes", _node, "qemu", id, "config"]) => {
@@ -907,6 +981,9 @@ fn route(s: &mut State, method: &str, path: &str, body: &str) -> (u16, Value) {
             }
             if let Some(p) = form.get("protection") {
                 vm.protection = p != "0";
+            }
+            if let Some(d) = form.get("description") {
+                vm.description = Some(d.clone());
             }
             if let Some(c) = form.get("cores").and_then(|v| v.parse().ok()) {
                 vm.cores = Some(c);
@@ -1055,6 +1132,18 @@ fn avail_of(s: &State, node: &str, storage: &str) -> u64 {
         .or_else(|| s.storage_avail_named.get(storage))
         .copied()
         .unwrap_or(s.storage_avail_bytes)
+}
+
+fn plugintype_of(s: &State, storage: &str) -> String {
+    s.storage_types
+        .get(storage)
+        .cloned()
+        .unwrap_or_else(|| "lvm".to_string())
+}
+
+/// The storage types on which Proxmox can make a linked clone.
+fn linkable(plugintype: &str) -> bool {
+    matches!(plugintype, "lvmthin" | "zfspool" | "rbd" | "btrfs")
 }
 
 fn lookup(s: &State, id: &str) -> Option<Vm> {

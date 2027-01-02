@@ -264,7 +264,9 @@ one component's business.
 ## Registering a guest
 
 A template that meets this contract becomes available to tenants by being named
-in the site registry. See [`site-config.md`](site-config.md). Tenants then name
+in the site registry, where a guest may also say `clone = "full"` to have every
+session be a whole copy of its template rather than a linked clone where the
+storage could link one (see `clone` in [`site-config.md`](site-config.md)). Tenants then name
 it in `guests`.
 
 The name is free-form and means nothing to the framework beyond "look this up in

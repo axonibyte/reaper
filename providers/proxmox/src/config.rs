@@ -66,6 +66,9 @@ pub struct Config {
     /// is generous next to any sane cron interval.
     pub sweep_within: Duration,
     pub request_timeout: Duration,
+    /// The site's default for how a session is made from its template;
+    /// a guest's own `clone = "full"` overrides `Auto` here, never the reverse.
+    pub clone_mode: reaper_core::provider::CloneMode,
 }
 
 #[derive(Debug)]
@@ -103,6 +106,7 @@ struct Raw {
     task_timeout: Option<String>,
     sweep_within: Option<String>,
     request_timeout: Option<String>,
+    clone: Option<String>,
 }
 
 pub fn from_table(table: &toml::Value) -> Result<Config, ConfigError> {
@@ -231,6 +235,11 @@ pub fn from_table(table: &toml::Value) -> Result<Config, ConfigError> {
         task_timeout: parse_dur("task_timeout", raw.task_timeout.as_ref(), "10m")?,
         sweep_within: parse_dur("sweep_within", raw.sweep_within.as_ref(), "15m")?,
         request_timeout: parse_dur("request_timeout", raw.request_timeout.as_ref(), "30s")?,
+        clone_mode: match raw.clone.as_deref() {
+            None => reaper_core::provider::CloneMode::Auto,
+            Some(word) => reaper_core::provider::CloneMode::parse(word)
+                .map_err(|e| err(format!("[proxmox] {e}")))?,
+        },
     })
 }
 

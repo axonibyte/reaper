@@ -4,7 +4,7 @@ Where the work actually stands. When this document disagrees with any other,
 trust this one -- the rest describe intended shapes, this describes the shape
 that exists.
 
-Last updated: 2026-12-31, against `main` at 8c7c4aa. The ref is named because
+Last updated: 2027-01-02, against `main` at 099bd53. The ref is named because
 HEAD is somebody else's variable in a shared tree: what follows was read at
 that commit and nothing here was carried over from an earlier reading.
 
@@ -55,6 +55,7 @@ template is resolved per node because a cluster holds a separate copy on each.
 | #37 | An `up` whose machine never answered fails, and keeps the machine tagged | Merged; released as **v0.5.1** (df543ca) |
 | #38 | Protection cleared alone and first, and in `destroy` -- issue #35, second shape (machine 9005) | Merged (79d8ce6); released as **v0.5.2** (d97145e) |
 | #39 | The session record written BEFORE the clone, so a CLI that dies inside one leaves a way back -- issue #35, third shape | Merged (8c7c4aa, rebased onto main and fast-forwarded by fable on its own green); released as **v0.5.2** |
+| 0.6.0 | A clone links where its storage can: `full=1` was sent on every clone because placement names the storage, and Proxmox will not link onto a named storage, so every session was a whole copy -- about a terabyte in one day on one consumer SSD (2027-01-01, measured on bass). Now a clone on the template's own snapshotting storage is linked; anywhere else it is a full copy that says why in the machine's description; `clone = "full"` per site or per guest overrides; `doctor` names each guest's mode and warns at 80% on a thin pool | In this release |
 | #45 | `data_storage` is no gate: the disk follows the pair and `doctor` prices the pool's pairs each on its own node (#34); a task ending `WARNINGS: n` finished (#42); the 0.5.2 bump | Merged (d97145e, fast-forwarded on CI run 103); released as **v0.5.2**, CI run 105 built the assets |
 
 Issues open against the series: #36 only (the rollout checklist, whose rows
